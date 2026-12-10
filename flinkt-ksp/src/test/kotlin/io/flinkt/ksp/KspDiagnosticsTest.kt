@@ -283,6 +283,76 @@ class KspDiagnosticsTest {
     }
 
     @Test
+    fun `rejects a recursive ring of any length, longer than the nesting budget included`() {
+        // A ring of 65 reaches its start only past 64 levels, and one of 200 far past them.
+        val code = "package com.example\n\nimport io.flinkt.FlinkType\n\n" + ring("Ring", 65) + ring("Long", 200)
+
+        val result = compileSingle(code).assertFailure("recursive cycle")
+        assertAllKspErrors(result)
+
+        for ((prefix, size) in listOf("Ring" to 65, "Long" to 200)) {
+            for (i in 0 until size) {
+                val cycle = (0..size).joinToString(" -> ") { "com.example.$prefix${(i + it) % size}" }
+                assertErrorContaining(result, "com.example.$prefix$i.next", "($cycle)")
+            }
+        }
+        assertEquals(265, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
+    fun `finds a short cycle that a long branch reaches first`() {
+        // From Root, the walk reaches X through 61 records on Hub.long before it tries Hub.short. A search that stops
+        // at 64 levels marks X visited on the long branch and never looks past it again.
+        val chain = (1..61).joinToString("") { i ->
+            val next = if (i == 61) "X" else "C${i + 1}"
+            "@FlinkType\ndata class C$i(val next: $next)\n\n"
+        }
+        val code = """
+            package com.example
+
+            import io.flinkt.FlinkType
+
+            @FlinkType
+            data class Root(val hub: Hub)
+
+            @FlinkType
+            data class Hub(val long: C1, val short: X)
+
+            @FlinkType
+            data class X(val y: Y1)
+
+            @FlinkType
+            data class Y1(val y: Y2)
+
+            @FlinkType
+            data class Y2(val root: Root)
+
+        """.trimIndent() + "\n" + chain
+
+        val result = compileSingle(code).assertFailure("recursive cycle")
+        assertAllKspErrors(result)
+        assertErrorContaining(
+            result,
+            "com.example.Root.hub",
+            "(com.example.Root -> com.example.Hub -> com.example.X -> com.example.Y1 -> com.example.Y2 -> com.example.Root)",
+        )
+    }
+
+    @Test
+    fun `accepts 64 levels of nested records and rejects 65`() {
+        val atBudget = compileSingle(chain("Deep", 64)).assertSuccess()
+        assertTrue(atBudget.errors.isEmpty(), atBudget.errors.joinToString("\n"))
+
+        val result = compileSingle(chain("Deep", 65)).assertFailure("more than the 64 levels")
+        assertAllKspErrors(result)
+        assertEquals(1, result.errors.size, result.errors.joinToString("\n"))
+        assertErrorContaining(
+            result,
+            "com.example.Deep1.next: com.example.Deep2 nests 64 levels of records, so com.example.Deep1 nests 65",
+        )
+    }
+
+    @Test
     fun `rejects cross-module @FlinkType field references explicitly until #24`() {
         val dependency = KotlinCompilation(KotlinCompiler.BUILD).compile(
             SourceFile(
@@ -316,6 +386,18 @@ class KspDiagnosticsTest {
         ).assertFailure("com.example.LocalUser.address", "com.external.ExternalAddress", "another module")
         assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
         assertAllKspErrors(result)
+    }
+
+    /** `prefix0` holds `prefix1`, and so on, and the last holds `prefix0`. */
+    private fun ring(prefix: String, size: Int): String = (0 until size).joinToString("") { i ->
+        "@FlinkType\ndata class $prefix$i(val next: $prefix${(i + 1) % size})\n\n"
+    }
+
+    /** `levels` records, each holding the next, the last holding a `Long`: `prefix1` nests `levels` levels. */
+    private fun chain(prefix: String, levels: Int): String = buildString {
+        append("package com.example\n\nimport io.flinkt.FlinkType\n\n")
+        for (i in 1 until levels) append("@FlinkType\ndata class $prefix$i(val next: $prefix${i + 1})\n\n")
+        append("@FlinkType\ndata class $prefix$levels(val id: Long)\n")
     }
 
     private fun assertAllKspErrors(result: CompilationResult) {

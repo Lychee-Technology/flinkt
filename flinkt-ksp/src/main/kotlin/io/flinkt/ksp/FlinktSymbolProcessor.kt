@@ -47,9 +47,10 @@ internal class FlinktSymbolProcessor(
         val annotated = resolver.getSymbolsWithAnnotation(FLINK_TYPE).toList()
         if (annotated.isEmpty()) return emptyList()
 
+        val graph = NestingGraph(resolver)
         val validRecords = mutableListOf<ValidatedRecord>()
         for (symbol in annotated) {
-            val record = validateRecord(symbol, resolver)
+            val record = validateRecord(symbol, resolver, graph)
             if (record == null) {
                 hasErrors = true
             } else {
@@ -100,7 +101,7 @@ internal class FlinktSymbolProcessor(
         return false
     }
 
-    private fun validateRecord(symbol: KSAnnotated, resolver: Resolver): ValidatedRecord? {
+    private fun validateRecord(symbol: KSAnnotated, resolver: Resolver, graph: NestingGraph): ValidatedRecord? {
         val declaration = symbol as? KSClassDeclaration
         if (declaration == null) {
             logger.error("@FlinkType applies to classes only", symbol)
@@ -264,8 +265,8 @@ internal class FlinktSymbolProcessor(
 
         if (!valid) return null
 
-        // Check for recursive cycles across nested @FlinkType fields.
-        if (!checkAcyclic(declaration, qualifiedName, fields, resolver)) {
+        // Check for recursive cycles and for nesting deeper than the persisted format's budget.
+        if (!checkNesting(declaration, qualifiedName, fields, graph)) {
             return null
         }
 
@@ -420,30 +421,40 @@ internal class FlinktSymbolProcessor(
     }
 
     /**
-     * Checks that [record] does not reach itself through nested `@FlinkType` data-class fields.
-     * Walks only via KSP type resolution and caps depth to guard against malformed cyclic graphs.
+     * Checks that [record] doesn't reach itself through nested `@FlinkType` data-class fields, and that it nests at
+     * most [MAX_NESTING_LEVELS] levels of records, the persisted format's nesting budget
+     * (docs/persisted-format.md, "Validation and budgets"). Both checks search the whole graph: a cycle of any length
+     * fails as recursive, and only an acyclic record can fail as too deep.
      */
-    private fun checkAcyclic(
+    private fun checkNesting(
         record: KSClassDeclaration,
         recordName: String,
         fields: List<ValidatedField>,
-        resolver: Resolver,
+        graph: NestingGraph,
     ): Boolean {
-        val rootBinaryName = record.binaryName()
         var valid = true
         for (field in fields) {
             val nested = field.kind as? FieldKind.NestedRecord ?: continue
-            val cycle = findCycle(
-                current = nested.declaration,
-                targetBinaryName = rootBinaryName,
-                path = mutableListOf(recordName),
-                visited = HashSet(),
-                resolver = resolver,
-            )
+            val nestedName = nested.declaration.displayName()
+            val cycle = graph.path(from = nested.declaration, to = record)
             if (cycle != null) {
                 logger.error(
-                    "$recordName.${field.name}: ${nested.declaration.qualifiedName?.asString()} forms a recursive " +
-                        "cycle (${cycle.joinToString(" -> ")}), and recursive types aren't supported yet",
+                    "$recordName.${field.name}: $nestedName forms a recursive cycle " +
+                        "(${(listOf(recordName) + cycle.map { it.displayName() }).joinToString(" -> ")}), and recursive " +
+                        "types aren't supported yet",
+                    field.property,
+                )
+                valid = false
+                continue
+            }
+            // Null when the nested record reaches a cycle that doesn't pass through this record: each record on that
+            // cycle fails as recursive itself.
+            val levels = graph.levels(nested.declaration) ?: continue
+            if (levels + 1 > MAX_NESTING_LEVELS) {
+                logger.error(
+                    "$recordName.${field.name}: $nestedName nests $levels levels of records, so $recordName nests " +
+                        "${levels + 1}, more than the $MAX_NESTING_LEVELS levels a persisted value may nest " +
+                        "(docs/persisted-format.md, \"Validation and budgets\")",
                     field.property,
                 )
                 valid = false
@@ -452,32 +463,115 @@ internal class FlinktSymbolProcessor(
         return valid
     }
 
-    private fun findCycle(
-        current: KSClassDeclaration,
-        targetBinaryName: String,
-        path: MutableList<String>,
-        visited: MutableSet<String>,
-        resolver: Resolver,
-    ): List<String>? {
-        val currentBinary = current.binaryName()
-        val currentName = current.qualifiedName?.asString() ?: currentBinary
-        if (currentBinary == targetBinaryName) {
-            return path + currentName
+    /**
+     * The records that a record's values contain: for each `@FlinkType` data class of this compilation, the
+     * `@FlinkType` data classes of this compilation that its non-null primary-constructor properties have as their
+     * types. It's reached only through KSP type resolution, so KSP records each edge, and each declaration's edges are
+     * resolved once per round. Every walk is iterative and visits each declaration once, so no chain of declarations,
+     * however long, overflows the processor's stack or cuts a search short.
+     */
+    private inner class NestingGraph(private val resolver: Resolver) {
+        private val edges = HashMap<String, List<KSClassDeclaration>>()
+
+        /** Levels by binary name: 1 for a record without nested records, or [REACHES_CYCLE]. */
+        private val levels = HashMap<String, Int>()
+
+        fun children(declaration: KSClassDeclaration): List<KSClassDeclaration> =
+            edges.getOrPut(declaration.binaryName()) {
+                constructorProperties(declaration).mapNotNull { property ->
+                    val resolved = property.type.resolve().unwrapTypeAliases(resolver)
+                    if (resolved.isError || resolved.isMarkedNullable) return@mapNotNull null
+                    val next = resolved.declaration as? KSClassDeclaration ?: return@mapNotNull null
+                    next.takeIf {
+                        it.classKind == ClassKind.CLASS && Modifier.DATA in it.modifiers &&
+                            it.hasAnnotation(FLINK_TYPE) && it.containingFile != null
+                    }
+                }.distinctBy { it.binaryName() }
+            }
+
+        /** A shortest path of records from [from] to [to], both included, or null if [from] doesn't reach [to]. */
+        fun path(from: KSClassDeclaration, to: KSClassDeclaration): List<KSClassDeclaration>? {
+            val target = to.binaryName()
+            val start = from.binaryName()
+            val parent = HashMap<String, KSClassDeclaration?>()
+            parent[start] = null
+            val queue = ArrayDeque<KSClassDeclaration>()
+            queue.addLast(from)
+            var found: KSClassDeclaration? = if (start == target) from else null
+            while (found == null && queue.isNotEmpty()) {
+                val current = queue.removeFirst()
+                for (child in children(current)) {
+                    val name = child.binaryName()
+                    if (name in parent) continue
+                    parent[name] = current
+                    if (name == target) {
+                        found = child
+                        break
+                    }
+                    queue.addLast(child)
+                }
+            }
+            var step: KSClassDeclaration = found ?: return null
+            val path = ArrayList<KSClassDeclaration>()
+            while (true) {
+                path += step
+                step = parent.getValue(step.binaryName()) ?: break
+            }
+            return path.asReversed()
         }
-        if (path.size >= MAX_CYCLE_DEPTH || !visited.add(currentBinary)) return null
-        path.add(currentName)
-        for (prop in constructorProperties(current)) {
-            val resolved = prop.type.resolve().unwrapTypeAliases(resolver)
-            if (resolved.isError || resolved.isMarkedNullable) continue
-            val next = resolved.declaration as? KSClassDeclaration ?: continue
-            if (next.classKind != ClassKind.CLASS || Modifier.DATA !in next.modifiers) continue
-            if (!next.hasAnnotation(FLINK_TYPE) || next.containingFile == null) continue
-            val cycle = findCycle(next, targetBinaryName, path, visited, resolver)
-            if (cycle != null) return cycle
+
+        /**
+         * How many levels of records a value of [declaration] nests, itself included, or null if [declaration]
+         * reaches a cycle. A post-order walk with an explicit stack, which computes each declaration's levels once.
+         */
+        fun levels(declaration: KSClassDeclaration): Int? {
+            val root = declaration.binaryName()
+            if (root !in levels) {
+                val onStack = HashSet<String>()
+                val stack = ArrayDeque<Frame>()
+                fun push(next: KSClassDeclaration, name: String) {
+                    onStack += name
+                    stack.addLast(Frame(name, children(next)))
+                }
+                push(declaration, root)
+                while (stack.isNotEmpty()) {
+                    val frame = stack.last()
+                    if (frame.next < frame.children.size) {
+                        val child = frame.children[frame.next++]
+                        val name = child.binaryName()
+                        val known = levels[name]
+                        when {
+                            known != null -> frame.absorb(known)
+                            // A declaration on the stack reaches this one, so this edge closes a cycle.
+                            name in onStack -> frame.absorb(REACHES_CYCLE)
+                            else -> push(child, name)
+                        }
+                    } else {
+                        stack.removeLast()
+                        onStack -= frame.name
+                        val result = if (frame.deepest == REACHES_CYCLE) REACHES_CYCLE else frame.deepest + 1
+                        levels[frame.name] = result
+                        stack.lastOrNull()?.absorb(result)
+                    }
+                }
+            }
+            return levels.getValue(root).takeIf { it != REACHES_CYCLE }
         }
-        path.removeAt(path.lastIndex)
-        return null
     }
+
+    private class Frame(val name: String, val children: List<KSClassDeclaration>) {
+        var next = 0
+
+        /** The most levels of any child so far, or [REACHES_CYCLE] once a child reaches a cycle. */
+        var deepest = 0
+
+        fun absorb(childLevels: Int) {
+            if (deepest == REACHES_CYCLE) return
+            deepest = if (childLevels == REACHES_CYCLE) REACHES_CYCLE else maxOf(deepest, childLevels)
+        }
+    }
+
+    private fun KSClassDeclaration.displayName(): String = qualifiedName?.asString() ?: binaryName()
 
     private fun emitRecordCodec(record: ValidatedRecord) {
         val nestedTypes = record.persistedFields
@@ -739,7 +833,11 @@ internal class FlinktSymbolProcessor(
         const val PERSISTED_FIELD_ORDER: String = "io.flinkt.PersistedFieldOrder"
         const val GENERATED_MODULE_PACKAGE: String = "io.flinkt.generated"
         const val ORDER_RULE: String = "@PersistedFieldOrder orders the primary-constructor properties of a @FlinkType record"
-        const val MAX_CYCLE_DEPTH: Int = 64
+        /** The persisted format's nesting budget, one level per record (docs/persisted-format.md). */
+        const val MAX_NESTING_LEVELS: Int = 64
+
+        /** [NestingGraph.levels] of a declaration that reaches a cycle. */
+        const val REACHES_CYCLE: Int = -1
 
         val SCALARS: Map<String, ScalarKind> = ScalarKind.entries.associateBy { it.kotlinName }
 
