@@ -5,6 +5,7 @@ import com.google.devtools.ksp.symbol.ClassKind
 import com.google.devtools.ksp.symbol.KSAnnotated
 import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSClassDeclaration
+import com.google.devtools.ksp.symbol.KSDeclaration
 import com.google.devtools.ksp.symbol.KSType
 import com.google.devtools.ksp.symbol.KSTypeAlias
 import com.google.devtools.ksp.symbol.KSTypeArgument
@@ -12,7 +13,12 @@ import com.google.devtools.ksp.symbol.KSTypeParameter
 import com.google.devtools.ksp.symbol.Variance
 import java.security.MessageDigest
 
-internal fun KSAnnotation.qualifiedName(): String? = annotationType.resolve().declaration.qualifiedName?.asString()
+/**
+ * The annotation class's qualified name, through any `typealias`es, so `@FT` with `typealias FT = FlinkType` is
+ * `io.flinkt.FlinkType`, as `Resolver.getSymbolsWithAnnotation` sees it.
+ */
+internal fun KSAnnotation.qualifiedName(): String? =
+    annotationType.resolve().declaration.expandTypeAliases().qualifiedName?.asString()
 
 internal fun KSAnnotated.hasAnnotation(qualifiedName: String): Boolean =
     annotations.any { it.qualifiedName() == qualifiedName }
@@ -104,6 +110,17 @@ internal fun KSClassDeclaration.unresolvedSupertypes(resolver: Resolver): List<P
             .map { declaration to it }
             .toList()
     }
+
+/** [this], or the declaration its `typealias`es name, followed through every alias layer; a cycle of aliases ends it. */
+internal fun KSDeclaration.expandTypeAliases(): KSDeclaration {
+    var current = this
+    val seen = HashSet<String>()
+    while (current is KSTypeAlias) {
+        if (!seen.add(current.qualifiedName?.asString() ?: current.simpleName.asString())) break
+        current = current.type.resolve().declaration
+    }
+    return current
+}
 
 /** Unwraps nested `typealias`es while preserving nullability from any alias layer. */
 internal fun KSType.unwrapTypeAliases(resolver: Resolver): KSType {

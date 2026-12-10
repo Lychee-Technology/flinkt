@@ -356,6 +356,48 @@ class KspCodecGenerationTest {
         assertTimeoutPreemptively(Duration.ofSeconds(30)) { codecFor(registry, loader, "com.example.L1A") }
     }
 
+    @Test
+    fun `an annotation through a typealias counts as the annotation it names, on a nested record and with field order`() {
+        val result = compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            typealias FT = FlinkType
+            typealias Order = PersistedFieldOrder
+
+            @FT
+            data class AliasedOnly(val id: Long)
+
+            @FlinkType
+            data class HolderOfAliased(val inner: AliasedOnly, val count: Int)
+
+            @FT
+            data class AliasedPinned(@property:Order(order = 1) val a: Long, @property:Order(order = 0) val b: Int)
+            """,
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val aliasedOnly = loader.loadClass("com.example.AliasedOnly")
+        val holder = loader.loadClass("com.example.HolderOfAliased")
+            .getConstructor(aliasedOnly, Int::class.javaPrimitiveType)
+            .newInstance(aliasedOnly.getConstructor(Long::class.javaPrimitiveType).newInstance(7L), 2)
+        val holderCodec = codecFor(registry, loader, "com.example.HolderOfAliased")
+        assertEquals("00 00 00 00 00 00 00 07 00 00 00 02", hex(serialize(holderCodec, holder)))
+        assertEquals(holder, roundTrip(holderCodec, holder))
+
+        // Order 0 is b, so b's 4 bytes come before a's 8.
+        val pinned = loader.loadClass("com.example.AliasedPinned")
+            .getConstructor(Long::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance(1L, 2)
+        val pinnedCodec = codecFor(registry, loader, "com.example.AliasedPinned")
+        assertEquals("00 00 00 02 00 00 00 00 00 00 00 01", hex(serialize(pinnedCodec, pinned)))
+        assertEquals(pinned, roundTrip(pinnedCodec, pinned))
+    }
+
     @ParameterizedTest
     @EnumSource(KotlinCompiler::class)
     fun `every allowed row of the persisted-state rule table compiles and round-trips, including explicit-api mode`(
