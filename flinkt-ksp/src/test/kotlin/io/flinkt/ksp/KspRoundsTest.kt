@@ -153,6 +153,43 @@ class KspRoundsTest {
     }
 
     @Test
+    fun `rejects state inherited from a later round's superclass, through an intermediate superclass or a typealias`() {
+        // Mid and the alias resolve in round 1, but the class above them only in round 2, so the children wait.
+        val result = compileInRounds(
+            handWritten = """
+                package com.example
+
+                import io.flinkt.FlinkType
+
+                open class Mid : GeneratedStatefulBase()
+
+                @FlinkType
+                data class ChildOfMid(val id: Long) : Mid()
+
+                typealias GeneratedAlias = GeneratedStatefulBase
+
+                @FlinkType
+                data class ChildViaAlias(val id: Long) : GeneratedAlias()
+            """,
+            rounds = listOf(
+                mapOf(
+                    "GeneratedStatefulBase" to """
+                        package com.example
+
+                        open class GeneratedStatefulBase {
+                            var hidden: Long = 0
+                        }
+                    """,
+                ),
+            ),
+        ).assertFailure(
+            "com.example.ChildOfMid inherits stored state com.example.GeneratedStatefulBase.hidden",
+            "com.example.ChildViaAlias inherits stored state com.example.GeneratedStatefulBase.hidden",
+        )
+        assertEquals(2, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
     fun `accepts 64 levels of nested records that end in a later round's record`() {
         // Deep63 waits for the generated Deep64, so Deep1 to Deep62, which nest it, wait too: checked in round 1,
         // Deep1 would count Deep63 as the last level.

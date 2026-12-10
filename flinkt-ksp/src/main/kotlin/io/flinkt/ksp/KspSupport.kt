@@ -68,10 +68,42 @@ internal fun KSClassDeclaration.codecSimpleName(): String {
     return "${mangled}_FlinktCodec"
 }
 
-/** The immediate superclass, excluding `kotlin.Any` and `java.lang.Object`. */
-internal fun KSClassDeclaration.superclass(): KSClassDeclaration? = superTypes
-    .mapNotNull { it.resolve().declaration as? KSClassDeclaration }
-    .firstOrNull { it.classKind == ClassKind.CLASS && it.qualifiedName?.asString() !in ANY_NAMES }
+/**
+ * The superclasses of [this], nearest first, excluding `kotlin.Any` and `java.lang.Object`, each reached through any
+ * `typealias`es. The chain ends where no supertype resolves to a class, as when the superclass doesn't resolve yet,
+ * which [unresolvedSupertypes] reports, and at a class it has already listed, which only a cyclic inheritance that the
+ * compiler rejects can produce.
+ */
+internal fun KSClassDeclaration.superclasses(resolver: Resolver): List<KSClassDeclaration> {
+    val chain = ArrayList<KSClassDeclaration>()
+    val seen = hashSetOf(binaryName())
+    var current = this
+    while (true) {
+        val next = current.superTypes
+            .map { it.resolve().unwrapTypeAliases(resolver) }
+            .filterNot { it.isError }
+            .mapNotNull { it.declaration as? KSClassDeclaration }
+            .firstOrNull { it.classKind == ClassKind.CLASS && it.qualifiedName?.asString() !in ANY_NAMES }
+            ?: return chain
+        if (!seen.add(next.binaryName())) return chain
+        chain += next
+        current = next
+    }
+}
+
+/**
+ * Each supertype of [this] or of one of its [superclasses] that doesn't resolve, through any `typealias`es, with the
+ * class that declares it. Such a type may be a superclass with state of its own, so the classes below it can't be
+ * checked for inherited state until it resolves.
+ */
+internal fun KSClassDeclaration.unresolvedSupertypes(resolver: Resolver): List<Pair<KSClassDeclaration, KSType>> =
+    (listOf(this) + superclasses(resolver)).flatMap { declaration ->
+        declaration.superTypes
+            .map { it.resolve().unwrapTypeAliases(resolver) }
+            .filter { it.isError }
+            .map { declaration to it }
+            .toList()
+    }
 
 /** Unwraps nested `typealias`es while preserving nullability from any alias layer. */
 internal fun KSType.unwrapTypeAliases(resolver: Resolver): KSType {

@@ -109,7 +109,7 @@ Annotating a Kotlin `data class` with `@FlinkType` instructs `flinkt-ksp` to gen
 | `val` or `var` primary-constructor property | persisted; a `var` makes the record mutable on `copy()` |
 | class-body property with a backing field (`val createdAt = now()`, `var count = 0`, `lateinit var`) | compile error: wouldn't survive restore; use a computed getter or constructor property |
 | delegated property (`by lazy`, `by Delegates.observable`) | compile error, for the same reason |
-| state inherited from a superclass with its own fields | compile error |
+| state inherited from a superclass with its own fields, at any depth, through a `typealias` too | compile error |
 | `private` or `protected` class, primary constructor, or constructor-property getter | compile error: generated code can't access it |
 | computed property (`val fullName get() = …`) | allowed and not persisted |
 | secondary constructor | allowed and ignored |

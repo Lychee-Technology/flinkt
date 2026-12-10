@@ -20,9 +20,9 @@ import com.google.devtools.ksp.symbol.Visibility
  * built-in scalars or other `@FlinkType` data classes in the same compilation).
  *
  * KSP may run [process] in several rounds, when another processor generates sources. Each round validates the
- * `@FlinkType` declarations that are new to it and emits their codecs. A declaration whose field or supertype isn't
- * resolvable yet, such as one another processor generates in a later round, is deferred to the next round, and one
- * that is still unresolvable after the last round fails. So is every declaration that nests, at any depth, a record
+ * `@FlinkType` declarations that are new to it and emits their codecs. A declaration whose field, supertype or
+ * superclass's supertype isn't resolvable yet, such as one another processor generates in a later round, is deferred
+ * to the next round, and one that is still unresolvable after the last round fails. So is every declaration that nests, at any depth, a record
  * whose field isn't resolvable yet, because the type a later round generates may add levels below it or close a
  * cycle through it: a declaration's nesting is checked once, against a graph without unresolved edges. The module
  * registry lists every round's declarations, so it's emitted once, in [finish], after the last round.
@@ -121,8 +121,9 @@ internal class FlinktSymbolProcessor(
     }
 
     /**
-     * What makes [declaration] wait for a later round: each primary-constructor property type and supertype that
-     * doesn't resolve, described as the error [finish] reports if it never does.
+     * What makes [declaration] wait for a later round: each primary-constructor property type, and each supertype of
+     * it or of one of its superclasses, that doesn't resolve through its `typealias`es, described as the error
+     * [finish] reports if it never does.
      */
     private fun unresolvedTypes(declaration: KSClassDeclaration, resolver: Resolver): List<String> {
         val name = declaration.qualifiedName?.asString() ?: declaration.simpleName.asString()
@@ -131,10 +132,9 @@ internal class FlinktSymbolProcessor(
             if (!resolved.isError) return@mapNotNull null
             "$name.${property.simpleName.asString()}: ${describeType(resolved)} couldn't be resolved"
         }
-        val supertypes = declaration.superTypes.mapNotNull { reference ->
-            val resolved = reference.resolve()
-            if (!resolved.isError) return@mapNotNull null
-            "$name: its supertype ${describeType(resolved)} couldn't be resolved"
+        val supertypes = declaration.unresolvedSupertypes(resolver).map { (owner, type) ->
+            val whose = if (owner == declaration) "its" else "its superclass ${owner.qualifiedName?.asString()}'s"
+            "$name: $whose supertype ${describeType(type)} couldn't be resolved"
         }
         return properties + supertypes
     }
@@ -277,8 +277,7 @@ internal class FlinktSymbolProcessor(
         }
 
         // Check superclasses for inherited stored state.
-        var superClass = declaration.superclass()
-        while (superClass != null) {
+        for (superClass in declaration.superclasses(resolver)) {
             val superName = superClass.qualifiedName?.asString() ?: superClass.simpleName.asString()
             for (prop in superClass.getDeclaredProperties()) {
                 if (Modifier.JAVA_STATIC in prop.modifiers) continue
@@ -291,7 +290,6 @@ internal class FlinktSymbolProcessor(
                     valid = false
                 }
             }
-            superClass = superClass.superclass()
         }
 
         // Validate primary-constructor property visibility and field types.

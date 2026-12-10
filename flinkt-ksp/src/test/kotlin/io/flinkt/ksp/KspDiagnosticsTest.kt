@@ -76,6 +76,73 @@ class KspDiagnosticsTest {
     }
 
     @Test
+    fun `rejects state inherited through a typealias, directly or through an intermediate superclass`() {
+        val code = """
+            package com.example
+
+            import io.flinkt.FlinkType
+
+            open class StatefulBase(val hidden: Long)
+
+            typealias BaseAlias = StatefulBase
+            typealias BaseAliasAlias = BaseAlias
+
+            @FlinkType
+            data class ChildViaAlias(val id: Long) : BaseAlias(1L)
+
+            open class MidBase : BaseAliasAlias(1L)
+
+            @FlinkType
+            data class GrandChildViaAlias(val id: Long) : MidBase()
+
+            abstract class VarBase {
+                var counter: Int = 0
+            }
+
+            typealias VarBaseAlias = VarBase
+
+            @FlinkType
+            data class ValOnlyOverVar(val id: Long) : VarBaseAlias()
+        """.trimIndent()
+
+        val result = compileSingle(code).assertFailure("inherits stored state")
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertAllKspErrors(result)
+        assertErrorContaining(result, "com.example.ChildViaAlias inherits stored state com.example.StatefulBase.hidden")
+        assertErrorContaining(result, "com.example.GrandChildViaAlias inherits stored state com.example.StatefulBase.hidden")
+        assertErrorContaining(result, "com.example.ValOnlyOverVar inherits stored state com.example.VarBase.counter")
+        assertEquals(3, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
+    fun `reports a superclass's supertype that doesn't resolve, through a typealias too`() {
+        val code = """
+            package com.example
+
+            import io.flinkt.FlinkType
+
+            typealias MissingAlias = MissingBase
+
+            @FlinkType
+            data class ChildMissingAlias(val id: Long) : MissingAlias()
+
+            open class Mid : MissingGrandBase()
+
+            @FlinkType
+            data class ChildOfMid(val id: Long) : Mid()
+        """.trimIndent()
+
+        val result = compileSingle(code).assertFailure("couldn't be resolved")
+        assertErrorContaining(result, "com.example.ChildMissingAlias: its supertype", "couldn't be resolved")
+        assertErrorContaining(
+            result,
+            "com.example.ChildOfMid: its superclass com.example.Mid's supertype",
+            "couldn't be resolved",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+    }
+
+    @Test
     fun `rejects inaccessible constructors, properties, and classes`() {
         val code = """
             package com.example
