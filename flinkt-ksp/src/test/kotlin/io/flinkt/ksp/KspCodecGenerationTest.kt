@@ -16,10 +16,12 @@ import io.flinkt.testing.compile.KotlinCompiler
 import io.flinkt.testing.compile.Origin
 import io.flinkt.testing.compile.SourceFile
 import java.io.File
+import java.time.Duration
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -295,6 +297,63 @@ class KspCodecGenerationTest {
         addressClass.getMethod("setZip", Int::class.javaPrimitiveType).invoke(addr1, 99999)
         val copiedShipping = orderClass.getMethod("getShipping").invoke(copiedOrder)
         assertEquals(10115, addressClass.getMethod("getZip").invoke(copiedShipping))
+    }
+
+    @Test
+    fun `records reached through converging paths share one codec per resolution`() {
+        // Top holds Left and Right, which both hold Shared. Below them, a ladder of 25 levels in which both records of
+        // each level hold both records of the next: 51 declarations, 2^26 - 1 factory calls if each path created its
+        // own codecs.
+        val ladder = buildString {
+            for (level in 1..25) {
+                val next = if (level == 25) listOf("Leaf", "Leaf") else listOf("L${level + 1}A", "L${level + 1}B")
+                for (side in listOf("A", "B")) {
+                    append("@FlinkType\ndata class L$level$side(val a: ${next[0]}, val b: ${next[1]})\n\n")
+                }
+            }
+            append("@FlinkType\ndata class Leaf(val id: Long)\n")
+        }
+        val result = compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+
+            @FlinkType
+            data class Shared(var id: Long)
+
+            @FlinkType
+            data class Left(val shared: Shared, val tag: String)
+
+            @FlinkType
+            data class Right(val shared: Shared)
+
+            @FlinkType
+            data class Top(val left: Left, val right: Right)
+
+            """.trimIndent() + "\n" + ladder,
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+
+        val shared = loader.loadClass("com.example.Shared")
+        val left = loader.loadClass("com.example.Left")
+        val right = loader.loadClass("com.example.Right")
+        val top = loader.loadClass("com.example.Top")
+        val value = top.getConstructor(left, right).newInstance(
+            left.getConstructor(shared, String::class.java).newInstance(shared.getConstructor(Long::class.javaPrimitiveType).newInstance(1L), "l"),
+            right.getConstructor(shared).newInstance(shared.getConstructor(Long::class.javaPrimitiveType).newInstance(2L)),
+        )
+        val topCodec = codecFor(registry, loader, "com.example.Top")
+        assertEquals("00 00 00 00 00 00 00 01 02 6c 00 00 00 00 00 00 00 02", hex(serialize(topCodec, value)))
+        assertEquals(value, roundTrip(topCodec, value))
+        val copied = topCodec.copy(value)
+        assertEquals(value, copied)
+        assertNotSame(value, copied)
+
+        // Each of the 51 codecs is created once, so resolving the top of the ladder takes milliseconds, not minutes.
+        assertTimeoutPreemptively(Duration.ofSeconds(30)) { codecFor(registry, loader, "com.example.L1A") }
     }
 
     @ParameterizedTest

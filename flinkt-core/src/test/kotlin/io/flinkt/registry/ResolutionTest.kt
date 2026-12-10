@@ -31,12 +31,14 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import kotlin.reflect.KClass
 import kotlin.reflect.KType
 import kotlin.reflect.typeOf
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -98,6 +100,42 @@ class ResolutionTest {
         assertInstanceOf(OrderCodec::class.java, codec)
         repeat(3) { i -> assertEquals(Order(i.toLong(), User(1, "Ada")), roundTrip(codec, Order(i.toLong(), User(1, "Ada")))) }
         assertEquals(before + 1, UserCodecFactory.created.get(), "serializing looked no codec up")
+    }
+
+    @Test
+    fun `a type reached through several paths gets one codec, created once per resolution`() {
+        // Below the top, both records of each level hold both records of the next, so the paths to the bottom double at
+        // every level: 191 factory calls if each path created its own codecs, for 14 types.
+        val levels: List<List<Pair<KClass<*>, KType>>> = listOf(
+            listOf(D0::class to typeOf<D0>()),
+            listOf(D1A::class to typeOf<D1A>(), D1B::class to typeOf<D1B>()),
+            listOf(D2A::class to typeOf<D2A>(), D2B::class to typeOf<D2B>()),
+            listOf(D3A::class to typeOf<D3A>(), D3B::class to typeOf<D3B>()),
+            listOf(D4A::class to typeOf<D4A>(), D4B::class to typeOf<D4B>()),
+            listOf(D5A::class to typeOf<D5A>(), D5B::class to typeOf<D5B>()),
+            listOf(D6A::class to typeOf<D6A>(), D6B::class to typeOf<D6B>()),
+            listOf(DLeaf::class to typeOf<DLeaf>()),
+        )
+        val calls = HashMap<KClass<*>, Int>()
+        val converging = TypeRegistry.of(
+            module { registry ->
+                for ((index, level) in levels.withIndex()) {
+                    val next = levels.getOrNull(index + 1).orEmpty()
+                    for ((type, _) in level) registry.node(type, next.map { it.second }, calls)
+                }
+            },
+        )
+
+        val top = converging.codecOf<D0>() as NodeCodec<*>
+        assertEquals(levels.flatten().associate { it.first to 1 }, calls, "each factory ran once")
+        val (a, b) = top.children.map { it as NodeCodec<*> }
+        assertSame(a.children[0], b.children[0], "D1A and D1B share the codec of D2A")
+        assertSame(a.children[1], b.children[1], "D1A and D1B share the codec of D2B")
+
+        // Nothing outlives a resolution: the next one creates every codec again.
+        val again = converging.codecOf<D0>() as NodeCodec<*>
+        assertEquals(levels.flatten().associate { it.first to 2 }, calls, "each factory ran once more")
+        assertNotSame(top.children[0], again.children[0])
     }
 
     @Test
@@ -285,8 +323,25 @@ class ResolutionTest {
         override fun register(registry: MutableTypeRegistry) = body(registry)
     }
 
+    private fun <T : Any> MutableTypeRegistry.node(type: KClass<T>, children: List<KType>, calls: MutableMap<KClass<*>, Int>) {
+        val fields = children.mapIndexed { i, child -> FieldSchema("f$i", SchemaType.ClassType((child.classifier as KClass<*>).java.name)) }
+        register(type, RecordSchema(type.java.name, fields)) { context ->
+            calls.merge(type, 1, Int::plus)
+            NodeCodec<T>(children.map(context::codec))
+        }
+    }
+
     private companion object {
         val LONG = SchemaType.ClassType("kotlin.Long")
+    }
+
+    /** A codec that only records the codecs its factory got. */
+    private class NodeCodec<T>(val children: List<GeneratedCodec<*>>) : GeneratedCodec<T> {
+        override fun serialize(value: T, output: java.io.DataOutput): Unit = throw UnsupportedOperationException()
+
+        override fun deserialize(input: java.io.DataInput): T = throw UnsupportedOperationException()
+
+        override fun copy(value: T): T = value
     }
 
     private object PlainCodec : GeneratedCodec<Plain> {
@@ -320,3 +375,18 @@ internal fun <T> roundTrip(codec: GeneratedCodec<T>, value: T): T {
     return codec.deserialize(input).also { assertEquals(-1, input.read(), "the codec read every byte it wrote") }
 }
 
+// A converging graph of records: see `a type reached through several paths gets one codec, created once per resolution`.
+private class D0
+private class D1A
+private class D1B
+private class D2A
+private class D2B
+private class D3A
+private class D3B
+private class D4A
+private class D4B
+private class D5A
+private class D5B
+private class D6A
+private class D6B
+private class DLeaf
