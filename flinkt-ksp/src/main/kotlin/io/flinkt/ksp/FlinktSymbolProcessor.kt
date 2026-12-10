@@ -22,8 +22,10 @@ import com.google.devtools.ksp.symbol.Visibility
  * KSP may run [process] in several rounds, when another processor generates sources. Each round validates the
  * `@FlinkType` declarations that are new to it and emits their codecs. A declaration whose field or supertype isn't
  * resolvable yet, such as one another processor generates in a later round, is deferred to the next round, and one
- * that is still unresolvable after the last round fails. The module registry lists every round's declarations, so
- * it's emitted once, in [finish], after the last round.
+ * that is still unresolvable after the last round fails. So is every declaration that nests, at any depth, a record
+ * whose field isn't resolvable yet, because the type a later round generates may add levels below it or close a
+ * cycle through it: a declaration's nesting is checked once, against a graph without unresolved edges. The module
+ * registry lists every round's declarations, so it's emitted once, in [finish], after the last round.
  *
  * Output incremental classification (recorded in `docs/architecture.md`):
  * - Per-type codec file (`<MangledName>_FlinktCodec.kt`): **isolating**, with only that declaration's own containing
@@ -61,10 +63,19 @@ internal class FlinktSymbolProcessor(
 
         // In a later round, only the declarations of newly generated files and the ones deferred last round.
         val annotated = resolver.getSymbolsWithAnnotation(FLINK_TYPE).toList()
+        val graph = NestingGraph(resolver)
+        val nestsUnresolved = graph.nestingUnresolved(annotated.filterIsInstance<KSClassDeclaration>())
         val deferred = mutableListOf<KSAnnotated>()
         val unresolvedNow = mutableListOf<String>()
         val ready = annotated.filter { symbol ->
-            val missing = (symbol as? KSClassDeclaration)?.let { unresolvedTypes(it, resolver) }.orEmpty()
+            val declaration = symbol as? KSClassDeclaration ?: return@filter true
+            val missing = unresolvedTypes(declaration, resolver).ifEmpty {
+                val nested = nestsUnresolved[declaration.binaryName()] ?: return@ifEmpty emptyList()
+                listOf(
+                    "${declaration.displayName()}: it nests ${nested.displayName()}, which has a property type that " +
+                        "couldn't be resolved, so its nesting can't be checked",
+                )
+            }
             if (missing.isNotEmpty()) {
                 deferred += symbol
                 unresolvedNow += missing
@@ -73,7 +84,6 @@ internal class FlinktSymbolProcessor(
         }
         unresolved = unresolvedNow
 
-        val graph = NestingGraph(resolver)
         val validRecords = mutableListOf<ValidatedRecord>()
         for (symbol in ready) {
             val record = validateRecord(symbol, resolver, graph)
@@ -529,17 +539,25 @@ internal class FlinktSymbolProcessor(
      * types. It's reached only through KSP type resolution, so KSP records each edge, and each declaration's edges are
      * resolved once per round. Every walk is iterative and visits each declaration once, so no chain of declarations,
      * however long, overflows the processor's stack or cuts a search short.
+     *
+     * A property whose type doesn't resolve yet is no edge, so the graph is complete only for the declarations that
+     * reach no such property: [nestingUnresolved] finds the others, which wait for a later round.
      */
     private inner class NestingGraph(private val resolver: Resolver) {
         private val edges = HashMap<String, List<KSClassDeclaration>>()
 
+        /** Binary names of the declarations whose edges [children] resolved with a property type that didn't resolve. */
+        private val unresolved = HashSet<String>()
+
         /** Levels by binary name: 1 for a record without nested records, or [REACHES_CYCLE]. */
         private val levels = HashMap<String, Int>()
 
-        fun children(declaration: KSClassDeclaration): List<KSClassDeclaration> =
-            edges.getOrPut(declaration.binaryName()) {
+        fun children(declaration: KSClassDeclaration): List<KSClassDeclaration> {
+            val name = declaration.binaryName()
+            return edges.getOrPut(name) {
                 constructorProperties(declaration).mapNotNull { property ->
                     val resolved = property.type.resolve().unwrapTypeAliases(resolver)
+                    if (resolved.isError) unresolved += name
                     if (resolved.isError || resolved.isMarkedNullable) return@mapNotNull null
                     val next = resolved.declaration as? KSClassDeclaration ?: return@mapNotNull null
                     next.takeIf {
@@ -548,6 +566,47 @@ internal class FlinktSymbolProcessor(
                     }
                 }.distinctBy { it.binaryName() }
             }
+        }
+
+        /**
+         * Each declaration that [roots] reach, themselves included, and that nests a declaration with a
+         * primary-constructor property type that doesn't resolve yet, by binary name, mapped to one such nested
+         * declaration. A declaration with such a property of its own is left out, because it waits for that type
+         * anyway. One walk explores everything [roots] reach, and one walks the reversed edges from those declarations.
+         */
+        fun nestingUnresolved(roots: List<KSClassDeclaration>): Map<String, KSClassDeclaration> {
+            val holders = HashMap<String, MutableList<KSClassDeclaration>>()
+            val sources = ArrayList<KSClassDeclaration>()
+            val seen = HashSet<String>()
+            val queue = ArrayDeque<KSClassDeclaration>()
+            for (root in roots) if (seen.add(root.binaryName())) queue.addLast(root)
+            while (queue.isNotEmpty()) {
+                val current = queue.removeFirst()
+                val children = children(current)
+                if (current.binaryName() in unresolved) sources += current
+                for (child in children) {
+                    val name = child.binaryName()
+                    holders.getOrPut(name) { ArrayList() } += current
+                    if (seen.add(name)) queue.addLast(child)
+                }
+            }
+
+            val result = HashMap<String, KSClassDeclaration>()
+            val reached = sources.mapTo(HashSet()) { it.binaryName() }
+            val reverse = ArrayDeque<Pair<KSClassDeclaration, KSClassDeclaration>>()
+            for (source in sources) reverse.addLast(source to source)
+            while (reverse.isNotEmpty()) {
+                val (current, source) = reverse.removeFirst()
+                for (holder in holders[current.binaryName()].orEmpty()) {
+                    val name = holder.binaryName()
+                    if (reached.add(name)) {
+                        result[name] = source
+                        reverse.addLast(holder to source)
+                    }
+                }
+            }
+            return result
+        }
 
         /** A shortest path of records from [from] to [to], both included, or null if [from] doesn't reach [to]. */
         fun path(from: KSClassDeclaration, to: KSClassDeclaration): List<KSClassDeclaration>? {

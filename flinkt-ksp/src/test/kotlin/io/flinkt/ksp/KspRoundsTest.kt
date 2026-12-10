@@ -11,6 +11,7 @@ import io.flinkt.testing.compile.SourceFile
 import java.io.File
 import java.nio.file.Path
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
@@ -149,6 +150,66 @@ class KspRoundsTest {
             data class Ghost(val id: Long, val missing: Missing)
             """,
         ).assertFailure("com.example.Ghost.missing:", "couldn't be resolved")
+    }
+
+    @Test
+    fun `accepts 64 levels of nested records that end in a later round's record`() {
+        // Deep63 waits for the generated Deep64, so Deep1 to Deep62, which nest it, wait too: checked in round 1,
+        // Deep1 would count Deep63 as the last level.
+        val result = compileInRounds(
+            handWritten = chain(1 until 64, last = 64),
+            rounds = listOf(mapOf("Deep64" to header + "@FlinkType\ndata class Deep64(val id: Long)\n")),
+        ).assertSuccess()
+        assertTrue(result.errors.isEmpty(), result.errors.joinToString("\n"))
+
+        val loader = result.classLoader()
+        val codec = codecFor(TypeRegistry.load(loader), loader, "com.example.Deep1")
+        var value: Any = loader.loadClass("com.example.Deep64")
+            .getConstructor(Long::class.javaPrimitiveType).newInstance(42L)
+        for (i in 63 downTo 1) {
+            value = loader.loadClass("com.example.Deep$i").getConstructor(value.javaClass).newInstance(value)
+        }
+        assertEquals("00 00 00 00 00 00 00 2a", hex(serialize(codec, value)))
+        assertEquals(value, roundTrip(codec, value))
+    }
+
+    @Test
+    fun `rejects 65 levels of nested records that end in a later round's record`() {
+        val result = compileInRounds(
+            handWritten = chain(1 until 65, last = 65),
+            rounds = listOf(mapOf("Deep65" to header + "@FlinkType\ndata class Deep65(val id: Long)\n")),
+        ).assertFailure(
+            "com.example.Deep1.next: com.example.Deep2 nests 64 levels of records, so com.example.Deep1 nests 65",
+        )
+        assertEquals(1, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
+    fun `reports a record that nests a field type no round generates`() {
+        // Outer waits for Missing too, so it's reported, even where Inner's own diagnostic isn't.
+        KspTestSupport.compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+
+            @FlinkType
+            data class Outer(val inner: Inner)
+
+            @FlinkType
+            data class Inner(val id: Long, val missing: Missing)
+            """,
+        ).assertFailure(
+            "com.example.Inner.missing:",
+            "com.example.Outer: it nests com.example.Inner, which has a property type that couldn't be resolved",
+        )
+    }
+
+    private val header = "package com.example\n\nimport io.flinkt.FlinkType\n\n"
+
+    /** `Deep<i>` for each of [levels], each holding the next, the last holding `Deep<last>`. */
+    private fun chain(levels: IntRange, last: Int): String = header + levels.joinToString("") { i ->
+        "@FlinkType\ndata class Deep$i(val next: Deep${if (i == levels.last) last else i + 1})\n\n"
     }
 
     /**
