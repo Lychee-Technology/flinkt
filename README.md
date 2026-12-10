@@ -114,6 +114,7 @@ Annotating a Kotlin `data class` with `@FlinkType` instructs `flinkt-ksp` to gen
 | computed property (`val fullName get() = …`) | allowed and not persisted |
 | secondary constructor | allowed and ignored |
 | default argument values, `init` blocks that only check arguments (`require`) | allowed; `init` runs on every `deserialize`, and on `copy` when the record has a `var` property or a nested record (a `val`-only record of built-in fields is returned as-is by `copy`). An `init` block that mutates a constructor property or component, or a value written while failing those checks, is excluded by contract ([details](docs/architecture.md#rebuilding-through-the-constructor)) |
+| interface delegation (`: Greeter by impl`) | allowed only when the constructor properties determine the delegate, which isn't persisted and is rebuilt on `deserialize`; not checked, because KSP can't see it ([details](docs/architecture.md#rebuilding-through-the-constructor)) |
 | `internal` class, primary constructor, or properties | allowed |
 | non-data class or generic data class | compile error until #19, #21, and #22 |
 | a record that holds itself, directly or through other records, however long the cycle | compile error until recursive types are supported |
