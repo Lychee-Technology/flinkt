@@ -19,6 +19,12 @@ import com.google.devtools.ksp.symbol.Visibility
  * KSP processor for `@FlinkType` declarations (first slice: non-generic data classes whose fields are non-null
  * built-in scalars or other `@FlinkType` data classes in the same compilation).
  *
+ * KSP may run [process] in several rounds, when another processor generates sources. Each round validates the
+ * `@FlinkType` declarations that are new to it and emits their codecs. A declaration whose field or supertype isn't
+ * resolvable yet, such as one another processor generates in a later round, is deferred to the next round, and one
+ * that is still unresolvable after the last round fails. The module registry lists every round's declarations, so
+ * it's emitted once, in [finish], after the last round.
+ *
  * Output incremental classification (recorded in `docs/architecture.md`):
  * - Per-type codec file (`<MangledName>_FlinktCodec.kt`): **isolating**, with only that declaration's own containing
  *   file as its root source. Referenced declarations (such as nested `@FlinkType` field types and superclasses) are
@@ -31,25 +37,45 @@ internal class FlinktSymbolProcessor(
     private val logger: KSPLogger,
     private val kotlinVersion: KotlinVersion,
 ) : SymbolProcessor {
-    private var done = false
+    private var checkedKotlinVersion = false
+
+    /**
+     * Every round's valid records so far, which [finish] registers: their names, and the containing files that its
+     * `Dependencies` name. No other symbol outlives its round.
+     */
+    private val registrations = ArrayList<Registration>()
+
+    /** The unresolvable types of the records the last round deferred, which [finish] reports if they're still deferred. */
+    private var unresolved: List<String> = emptyList()
 
     override fun process(resolver: Resolver): List<KSAnnotated> {
-        if (done) return emptyList()
-        done = true
-
-        checkMinimumKotlinVersion()
+        if (!checkedKotlinVersion) {
+            checkedKotlinVersion = true
+            checkMinimumKotlinVersion()
+        }
 
         var hasErrors = false
         for (symbol in resolver.getSymbolsWithAnnotation(PERSISTED_FIELD_ORDER)) {
             if (!validatePersistedFieldOrderTarget(symbol)) hasErrors = true
         }
 
+        // In a later round, only the declarations of newly generated files and the ones deferred last round.
         val annotated = resolver.getSymbolsWithAnnotation(FLINK_TYPE).toList()
-        if (annotated.isEmpty()) return emptyList()
+        val deferred = mutableListOf<KSAnnotated>()
+        val unresolvedNow = mutableListOf<String>()
+        val ready = annotated.filter { symbol ->
+            val missing = (symbol as? KSClassDeclaration)?.let { unresolvedTypes(it, resolver) }.orEmpty()
+            if (missing.isNotEmpty()) {
+                deferred += symbol
+                unresolvedNow += missing
+            }
+            missing.isEmpty()
+        }
+        unresolved = unresolvedNow
 
         val graph = NestingGraph(resolver)
         val validRecords = mutableListOf<ValidatedRecord>()
-        for (symbol in annotated) {
+        for (symbol in ready) {
             val record = validateRecord(symbol, resolver, graph)
             if (record == null) {
                 hasErrors = true
@@ -60,13 +86,47 @@ internal class FlinktSymbolProcessor(
 
         if (hasErrors) return emptyList()
 
-        // Sort deterministically by JVM binary name so generated registry output is reproducible across builds.
-        val sortedRecords = validRecords.sortedBy { it.binaryName }
-        for (record in sortedRecords) {
+        // Sort deterministically by JVM binary name so generated output is reproducible across builds.
+        for (record in validRecords.sortedBy { it.binaryName }) {
             emitRecordCodec(record)
+            registrations += Registration(
+                containingFile = record.containingFile,
+                packageName = record.packageName,
+                binaryName = record.binaryName,
+                kotlinReference = record.kotlinReference,
+                codecSimpleName = record.codecSimpleName,
+            )
         }
-        emitModuleAndService(sortedRecords)
-        return emptyList()
+        return deferred
+    }
+
+    /** Called once, after the last round, only if no round reported an error. */
+    override fun finish() {
+        if (unresolved.isNotEmpty()) {
+            for (message in unresolved) logger.error(message)
+            return
+        }
+        if (registrations.isEmpty()) return
+        emitModuleAndService(registrations.sortedBy { it.binaryName })
+    }
+
+    /**
+     * What makes [declaration] wait for a later round: each primary-constructor property type and supertype that
+     * doesn't resolve, described as the error [finish] reports if it never does.
+     */
+    private fun unresolvedTypes(declaration: KSClassDeclaration, resolver: Resolver): List<String> {
+        val name = declaration.qualifiedName?.asString() ?: declaration.simpleName.asString()
+        val properties = constructorProperties(declaration).mapNotNull { property ->
+            val resolved = property.type.resolve().unwrapTypeAliases(resolver)
+            if (!resolved.isError) return@mapNotNull null
+            "$name.${property.simpleName.asString()}: ${describeType(resolved)} couldn't be resolved"
+        }
+        val supertypes = declaration.superTypes.mapNotNull { reference ->
+            val resolved = reference.resolve()
+            if (!resolved.isError) return@mapNotNull null
+            "$name: its supertype ${describeType(resolved)} couldn't be resolved"
+        }
+        return properties + supertypes
     }
 
     private fun checkMinimumKotlinVersion() {
@@ -713,7 +773,7 @@ internal class FlinktSymbolProcessor(
         append(indent).append(")\n")
     }
 
-    private fun emitModuleAndService(records: List<ValidatedRecord>) {
+    private fun emitModuleAndService(records: List<Registration>) {
         // Code in a named package can't reference classes in the unnamed (root) package, so emit the module in the
         // unnamed package if any @FlinkType declaration is in it; otherwise use io.flinkt.generated.
         val hasRootPackageRecord = records.any { it.packageName.isEmpty() }
@@ -792,6 +852,15 @@ internal class FlinktSymbolProcessor(
         val codecSimpleName: String,
         val constructorFields: List<ValidatedField>,
         val persistedFields: List<ValidatedField>,
+    )
+
+    /** What the module registry needs of a record that an earlier round validated. */
+    private class Registration(
+        val containingFile: KSFile,
+        val packageName: String,
+        val binaryName: String,
+        val kotlinReference: String,
+        val codecSimpleName: String,
     )
 
     private class ValidatedField(
