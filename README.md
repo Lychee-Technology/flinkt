@@ -121,7 +121,7 @@ Annotating a Kotlin `data class` with `@FlinkType` instructs `flinkt-ksp` to gen
 | a record that holds itself, directly or through other records, however long the cycle | compile error until recursive types are supported |
 | a record that nests more than 64 levels of records, itself included | compile error: the persisted format's [nesting budget](docs/persisted-format.md#validation-and-budgets) |
 
-**Persisted field order.** Fields are written in primary-constructor order by default. To pin or choose another layout order, annotate every primary-constructor property with `@property:PersistedFieldOrder(order = N)` using unique, non-negative `Int` keys (gaps allowed). Partial coverage, negative or duplicate keys, and annotations on non-persisted properties are compile errors.
+**Persisted field order.** Fields are written in primary-constructor order by default. To pin or choose another layout order, annotate every primary-constructor property with `@property:PersistedFieldOrder(order = N)` using unique, non-negative `Int` keys (gaps allowed). Partial coverage, negative or duplicate keys, a key that isn't an `Int` constant the processor can read, and annotations on non-persisted properties are compile errors.
 
 <a id="keep-flink-recognizable"></a>
 <a id="make-unsupported-types-explicit"></a>

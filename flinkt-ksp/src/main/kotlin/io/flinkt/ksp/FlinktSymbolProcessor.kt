@@ -9,6 +9,7 @@ import com.google.devtools.ksp.processing.Resolver
 import com.google.devtools.ksp.processing.SymbolProcessor
 import com.google.devtools.ksp.symbol.ClassKind
 import com.google.devtools.ksp.symbol.KSAnnotated
+import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSClassDeclaration
 import com.google.devtools.ksp.symbol.KSFile
 import com.google.devtools.ksp.symbol.KSPropertyDeclaration
@@ -21,9 +22,11 @@ import com.google.devtools.ksp.symbol.Visibility
  * built-in scalars or other `@FlinkType` data classes in the same compilation).
  *
  * KSP may run [process] in several rounds, when another processor generates sources. Each round validates the
- * `@FlinkType` declarations that are new to it and emits their codecs. A declaration whose field, supertype or
- * superclass's supertype isn't resolvable yet, such as one another processor generates in a later round, is deferred
- * to the next round, and one that is still unresolvable after the last round fails. So is every declaration that nests, at any depth, a record
+ * `@FlinkType` declarations that are new to it and emits their codecs. A declaration is deferred to the next round
+ * while anything its codec depends on isn't resolvable yet, such as what another processor generates in a later
+ * round ([unresolvedIn] lists what): a field's type, a supertype or a superclass's supertype, or a
+ * `@PersistedFieldOrder` key. One that is still unresolvable after the last round fails. So is every declaration
+ * that nests, at any depth, a record
  * whose field isn't resolvable yet, because the type a later round generates may add levels below it or close a
  * cycle through it: a declaration's nesting is checked once, against a graph without unresolved edges. The module
  * registry lists every round's declarations, so it's emitted once, in [finish], after the last round.
@@ -48,7 +51,7 @@ internal class FlinktSymbolProcessor(
      */
     private val registrations = ArrayList<Registration>()
 
-    /** The unresolvable types of the records the last round deferred, which [finish] reports if they're still deferred. */
+    /** What the records the last round deferred wait for, which [finish] reports if they're still deferred. */
     private var unresolved: List<String> = emptyList()
 
     override fun process(resolver: Resolver): List<KSAnnotated> {
@@ -75,7 +78,7 @@ internal class FlinktSymbolProcessor(
             val declaration = symbol as? KSClassDeclaration ?: return@filter true
             // Rejected whatever it waits for.
             if (declaration.isLocalClass()) return@filter true
-            val missing = unresolvedTypes(declaration, resolver).ifEmpty {
+            val missing = unresolvedIn(declaration, resolver).ifEmpty {
                 val nested = nestsUnresolved[declaration.binaryName()] ?: return@ifEmpty emptyList()
                 listOf(
                     "${declaration.displayName()}: it nests ${nested.displayName()}, which has a property type that " +
@@ -127,16 +130,22 @@ internal class FlinktSymbolProcessor(
     }
 
     /**
-     * What makes [declaration] wait for a later round: each primary-constructor property type, and each supertype of
-     * it or of one of its superclasses, that doesn't resolve through its `typealias`es, described as the error
-     * [finish] reports if it never does.
+     * What makes [declaration] wait for a later round, described as the errors [finish] reports if it's never there:
+     * - a primary-constructor property type that doesn't resolve through its `typealias`es;
+     * - a `@PersistedFieldOrder` whose `order` isn't an `Int` yet, as when it's a constant that doesn't resolve: the
+     *   record has no layout until every key is known, and never falls back to constructor order;
+     * - a supertype of it or of one of its superclasses that doesn't resolve through its `typealias`es.
      */
-    private fun unresolvedTypes(declaration: KSClassDeclaration, resolver: Resolver): List<String> {
+    private fun unresolvedIn(declaration: KSClassDeclaration, resolver: Resolver): List<String> {
         val name = declaration.qualifiedName?.asString() ?: declaration.simpleName.asString()
-        val properties = constructorProperties(declaration).mapNotNull { property ->
+        val properties = constructorProperties(declaration).flatMap { property ->
+            val propertyName = "$name.${property.simpleName.asString()}"
             val resolved = property.type.resolve().unwrapTypeAliases(resolver)
-            if (!resolved.isError) return@mapNotNull null
-            "$name.${property.simpleName.asString()}: ${describeType(resolved)} couldn't be resolved"
+            listOfNotNull(
+                "$propertyName: ${describeType(resolved)} couldn't be resolved".takeIf { resolved.isError },
+                "$propertyName: the order of its @PersistedFieldOrder couldn't be resolved to an Int constant"
+                    .takeIf { orderAnnotation(property) != null && orderKey(property) == null },
+            )
         }
         val supertypes = declaration.unresolvedSupertypes(resolver).map { (owner, type) ->
             val whose = if (owner == declaration) "its" else "its superclass ${owner.qualifiedName?.asString()}'s"
@@ -460,12 +469,16 @@ internal class FlinktSymbolProcessor(
         ctorProps: List<KSPropertyDeclaration>,
         fields: List<ValidatedField>,
     ): List<ValidatedField>? {
-        val keys = ctorProps.associateWith(::orderKey)
-        val annotated = ctorProps.filter { keys[it] != null }
+        // Constructor order is the layout only where no property has the annotation. An annotation whose key isn't
+        // an Int yet makes the record wait in process, so it never counts as absent here.
+        val annotated = ctorProps.filter { orderAnnotation(it) != null }
         if (annotated.isEmpty()) return fields
 
+        val keys = annotated.associateWith { property ->
+            checkNotNull(orderKey(property)) { "$recordName.${property.simpleName.asString()} has an unresolved order" }
+        }
         if (annotated.size != ctorProps.size) {
-            val missing = ctorProps.filter { keys[it] == null }
+            val missing = ctorProps - annotated.toSet()
             logger.error(
                 "$recordName has @PersistedFieldOrder on ${names(annotated)} and not on ${names(missing)}: put it " +
                     "on every primary-constructor property, or on none",
@@ -477,7 +490,7 @@ internal class FlinktSymbolProcessor(
         var valid = true
         val seen = HashMap<Int, KSPropertyDeclaration>()
         for (property in ctorProps) {
-            val key = keys.getValue(property)!!
+            val key = keys.getValue(property)
             val name = "$recordName.${property.simpleName.asString()}"
             if (key < 0) {
                 logger.error("$name has @PersistedFieldOrder(order = $key): an order is a non-negative Int", property)
@@ -936,12 +949,12 @@ internal class FlinktSymbolProcessor(
         property.extensionReceiver == null &&
             constructorPropertyParameters(owner).any { propertyName(it) == property.simpleName.asString() }
 
+    private fun orderAnnotation(property: KSPropertyDeclaration): KSAnnotation? =
+        property.annotations.firstOrNull { it.qualifiedName() == PERSISTED_FIELD_ORDER }
+
+    /** The `order` of [property]'s `@PersistedFieldOrder`, or null if it has none or its `order` isn't an `Int`. */
     private fun orderKey(property: KSPropertyDeclaration): Int? =
-        property.annotations
-            .firstOrNull { it.qualifiedName() == PERSISTED_FIELD_ORDER }
-            ?.arguments
-            ?.firstOrNull { it.name?.asString() == "order" }
-            ?.value as? Int
+        orderAnnotation(property)?.arguments?.firstOrNull { it.name?.asString() == "order" }?.value as? Int
 
     private fun names(properties: List<KSPropertyDeclaration>): String =
         properties.joinToString { it.simpleName.asString() }

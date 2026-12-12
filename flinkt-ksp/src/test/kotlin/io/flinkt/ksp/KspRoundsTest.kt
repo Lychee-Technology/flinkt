@@ -5,12 +5,16 @@ import io.flinkt.ksp.KspTestSupport.hex
 import io.flinkt.ksp.KspTestSupport.roundTrip
 import io.flinkt.ksp.KspTestSupport.serialize
 import io.flinkt.registry.TypeRegistry
+import io.flinkt.schema.RecordSchema
 import io.flinkt.testing.compile.CompilationResult
 import io.flinkt.testing.compile.KotlinCompilation
+import io.flinkt.testing.compile.KotlinCompiler
 import io.flinkt.testing.compile.SourceFile
 import java.io.File
 import java.nio.file.Path
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -240,6 +244,113 @@ class KspRoundsTest {
             "com.example.Inner.missing:",
             "com.example.Outer: it nests com.example.Inner, which has a property type that couldn't be resolved",
         )
+    }
+
+    @Test
+    fun `order keys that a later round's constants supply give the bytes of the same keys in source`() {
+        // Pinned's keys are all unresolved in round 1, and Mixed's only one: neither may fall back to constructor order.
+        val records = """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class Pinned(
+                @property:PersistedFieldOrder(Orders.A) val a: Int,
+                @property:PersistedFieldOrder(Orders.B) val b: Int,
+            )
+
+            @FlinkType
+            data class Mixed(
+                @property:PersistedFieldOrder(1) val a: Int,
+                @property:PersistedFieldOrder(Orders.B) val b: Int,
+            )
+        """
+        val orders = """
+            package com.example
+
+            object Orders {
+                const val A: Int = 1
+                const val B: Int = 0
+            }
+        """
+        val inSource = KspTestSupport.compile(
+            KotlinCompiler.BUILD,
+            SourceFile("com/example/Types.kt", records.trimIndent() + "\n"),
+            SourceFile("com/example/Orders.kt", orders.trimIndent() + "\n"),
+        )
+        val generated = compileInRounds(handWritten = records, rounds = listOf(mapOf("Orders" to orders)))
+
+        for ((build, result) in listOf("constants in source" to inSource, "generated constants" to generated)) {
+            result.assertSuccess()
+            val loader = result.classLoader()
+            val registry = TypeRegistry.load(loader)
+            for (name in listOf("com.example.Pinned", "com.example.Mixed")) {
+                val type = loader.loadClass(name)
+                val schema = assertInstanceOf(RecordSchema::class.java, registry.declaration(type)!!.schema)
+                assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name }, "$name, $build")
+                val value = type.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).newInstance(1, 2)
+                val codec = codecFor(registry, loader, name)
+                assertEquals("00 00 00 02 00 00 00 01", hex(serialize(codec, value)), "$name, $build")
+                assertEquals(value, roundTrip(codec, value), "$name, $build")
+            }
+        }
+    }
+
+    @Test
+    fun `rejects invalid order keys that a later round's constants supply`() {
+        val result = compileInRounds(
+            handWritten = """
+                package com.example
+
+                import io.flinkt.FlinkType
+                import io.flinkt.PersistedFieldOrder
+
+                @FlinkType
+                data class Event(
+                    @property:PersistedFieldOrder(Orders.A) val a: Int,
+                    @property:PersistedFieldOrder(Orders.B) val b: Int,
+                )
+            """,
+            rounds = listOf(
+                mapOf(
+                    "Orders" to """
+                        package com.example
+
+                        object Orders {
+                            const val A: Int = -1
+                            const val B: Int = -1
+                        }
+                    """,
+                ),
+            ),
+        ).assertFailure(
+            "com.example.Event.a has @PersistedFieldOrder(order = -1): an order is a non-negative Int",
+            "com.example.Event.b has @PersistedFieldOrder(order = -1), as com.example.Event.a has: each property's order is unique",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+    }
+
+    @Test
+    fun `reports an order key that no round resolves, and never emits a layout for its record`() {
+        val result = KspTestSupport.compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class Event(
+                @property:PersistedFieldOrder(Orders.A) val a: Int,
+                @property:PersistedFieldOrder(0) val b: Int,
+            )
+            """,
+        ).assertFailure("com.example.Event.a: the order of its @PersistedFieldOrder couldn't be resolved to an Int constant")
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertEquals(1, result.errors.size, result.errors.joinToString("\n"))
+        assertFalse(File(result.workDir, "ksp/kotlin/com/example/Event_FlinktCodec.kt").exists())
     }
 
     private val header = "package com.example\n\nimport io.flinkt.FlinkType\n\n"
