@@ -23,6 +23,13 @@ internal fun KSAnnotation.qualifiedName(): String? =
 internal fun KSAnnotated.hasAnnotation(qualifiedName: String): Boolean =
     annotations.any { it.qualifiedName() == qualifiedName }
 
+/**
+ * Whether [this] is declared in a function, a property accessor or an initializer, itself or one of its enclosing
+ * classes. Such a class has no name that code outside its function can reference.
+ */
+internal fun KSClassDeclaration.isLocalClass(): Boolean =
+    qualifiedName == null || generateSequence(parentDeclaration) { it.parentDeclaration }.any { it !is KSClassDeclaration }
+
 /** The name of [this] within its package, such as `User` or `Outer.Inner`. */
 internal fun KSClassDeclaration.nestedName(): String =
     generateSequence(this) { it.parentDeclaration as? KSClassDeclaration }

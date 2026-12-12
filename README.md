@@ -117,6 +117,7 @@ Annotating a Kotlin `data class` with `@FlinkType` instructs `flinkt-ksp` to gen
 | interface delegation (`: Greeter by impl`) | allowed only when the constructor properties determine the delegate, which isn't persisted and is rebuilt on `deserialize`; not checked, because KSP can't see it ([details](docs/architecture.md#rebuilding-through-the-constructor)) |
 | `internal` class, primary constructor, or properties | allowed |
 | non-data class or generic data class | compile error until #19, #21, and #22 |
+| class declared inside a function | compile error: generated code can't reference it; declare it at the top level or nested in a class |
 | a record that holds itself, directly or through other records, however long the cycle | compile error until recursive types are supported |
 | a record that nests more than 64 levels of records, itself included | compile error: the persisted format's [nesting budget](docs/persisted-format.md#validation-and-budgets) |
 

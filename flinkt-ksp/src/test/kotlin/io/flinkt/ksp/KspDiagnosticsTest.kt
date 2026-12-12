@@ -107,6 +107,33 @@ class KspDiagnosticsTest {
     }
 
     @Test
+    fun `rejects a @FlinkType class that is local to a function, and a field order in one`() {
+        val code = """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            fun main() {
+                @FlinkType
+                data class Local(val id: Long)
+
+                data class Unannotated(@property:PersistedFieldOrder(order = 0) val id: Long)
+            }
+        """.trimIndent()
+
+        val result = compileSingle(code).assertFailure("local class")
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertErrorContaining(
+            result,
+            "@FlinkType can't be applied to local class Local",
+            "Declare it at the top level or nested in a class",
+        )
+        assertErrorContaining(result, "@PersistedFieldOrder is on", "Unannotated", "isn't a @FlinkType")
+        assertEquals(2, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
     fun `rejects state inherited through a typealias, directly or through an intermediate superclass`() {
         val code = """
             package com.example

@@ -57,19 +57,24 @@ internal class FlinktSymbolProcessor(
             checkMinimumKotlinVersion()
         }
 
+        // Both searches look inside functions too, so a local declaration gets its diagnostic instead of no codec.
         var hasErrors = false
-        for (symbol in resolver.getSymbolsWithAnnotation(PERSISTED_FIELD_ORDER)) {
+        for (symbol in resolver.getSymbolsWithAnnotation(PERSISTED_FIELD_ORDER, inDepth = true)) {
             if (!validatePersistedFieldOrderTarget(symbol)) hasErrors = true
         }
 
         // In a later round, only the declarations of newly generated files and the ones deferred last round.
-        val annotated = resolver.getSymbolsWithAnnotation(FLINK_TYPE).toList()
+        val annotated = resolver.getSymbolsWithAnnotation(FLINK_TYPE, inDepth = true).toList()
         val graph = NestingGraph(resolver)
-        val nestsUnresolved = graph.nestingUnresolved(annotated.filterIsInstance<KSClassDeclaration>())
+        val nestsUnresolved = graph.nestingUnresolved(
+            annotated.filterIsInstance<KSClassDeclaration>().filterNot { it.isLocalClass() },
+        )
         val deferred = mutableListOf<KSAnnotated>()
         val unresolvedNow = mutableListOf<String>()
         val ready = annotated.filter { symbol ->
             val declaration = symbol as? KSClassDeclaration ?: return@filter true
+            // Rejected whatever it waits for.
+            if (declaration.isLocalClass()) return@filter true
             val missing = unresolvedTypes(declaration, resolver).ifEmpty {
                 val nested = nestsUnresolved[declaration.binaryName()] ?: return@ifEmpty emptyList()
                 listOf(
@@ -156,14 +161,15 @@ internal class FlinktSymbolProcessor(
     private fun validatePersistedFieldOrderTarget(symbol: KSAnnotated): Boolean {
         val property = symbol as? KSPropertyDeclaration
         val owner = property?.parentDeclaration as? KSClassDeclaration
-        val name = property?.let { (owner?.qualifiedName?.asString()?.let { "$it." } ?: "") + it.simpleName.asString() }
+        val ownerName = owner?.let { it.qualifiedName?.asString() ?: it.simpleName.asString() }
+        val name = property?.let { (ownerName?.let { "$it." } ?: "") + it.simpleName.asString() }
         val problem = when {
             property == null || owner == null -> "${name ?: "a declaration"}, which isn't a property of a class"
-            !owner.hasAnnotation(FLINK_TYPE) -> "$name, and ${owner.qualifiedName?.asString()} isn't a @FlinkType"
+            !owner.hasAnnotation(FLINK_TYPE) -> "$name, and $ownerName isn't a @FlinkType"
             Modifier.VALUE in owner.modifiers || Modifier.INLINE in owner.modifiers ->
                 "$name, the property of a value class, which is persisted as its underlying value and has no field order"
             owner.classKind != ClassKind.CLASS || Modifier.DATA !in owner.modifiers ->
-                "$name, and ${owner.qualifiedName?.asString()} isn't a record, whose properties are its fields"
+                "$name, and $ownerName isn't a record, whose properties are its fields"
             !isConstructorProperty(owner, property) ->
                 "$name, which isn't a primary-constructor property, so it isn't persisted"
             else -> return true
@@ -179,8 +185,12 @@ internal class FlinktSymbolProcessor(
             return null
         }
         val qualifiedName = declaration.qualifiedName?.asString()
-        if (qualifiedName == null) {
-            logger.error("@FlinkType can't be applied to local class ${declaration.simpleName.asString()}", declaration)
+        if (qualifiedName == null || declaration.isLocalClass()) {
+            logger.error(
+                "@FlinkType can't be applied to local class ${declaration.simpleName.asString()}, which generated " +
+                    "code can't reference. Declare it at the top level or nested in a class",
+                declaration,
+            )
             return null
         }
 
