@@ -72,6 +72,8 @@ internal class FlinktSymbolProcessor(
         }
 
         // Both searches look inside functions too, so a local declaration gets its diagnostic instead of no codec.
+        // KSP lists the declarations that are statements of a function's or an accessor's body, and none in a lambda,
+        // a nested block, an initializer or an init block.
         var hasErrors = false
         for (symbol in resolver.getSymbolsWithAnnotation(PERSISTED_FIELD_ORDER, inDepth = true)) {
             if (!validatePersistedFieldOrderTarget(symbol)) hasErrors = true
@@ -146,7 +148,8 @@ internal class FlinktSymbolProcessor(
      * What makes [declaration] wait for a later round, described as the errors [finish] reports if it's never there:
      * - a primary-constructor property type that [unsettledType] describes;
      * - an annotation on a primary-constructor property whose type doesn't resolve, which may be an alias of
-     *   `@PersistedFieldOrder`;
+     *   `@PersistedFieldOrder`. KSP lists such an annotation on the property even without a use-site target, where
+     *   its type's targets would decide between the property and its parameter;
      * - a `@PersistedFieldOrder` whose `order` isn't an `Int` yet, as when it's a constant that doesn't resolve: the
      *   record has no layout until every key is known, and never falls back to constructor order;
      * - a supertype of it or of one of its superclasses that doesn't resolve through its `typealias`es.
@@ -158,7 +161,7 @@ internal class FlinktSymbolProcessor(
             listOfNotNull(
                 unsettledType(property, resolver)?.let { "$propertyName: $it" },
                 "$propertyName: an annotation on it couldn't be resolved, so it can't be told from @PersistedFieldOrder"
-                    .takeIf { constructorPropertyAnnotations(declaration, property).any { it.isUnresolved() } },
+                    .takeIf { property.hasUnresolvedAnnotation() },
                 "$propertyName: the order of its @PersistedFieldOrder couldn't be resolved to an Int constant"
                     .takeIf { orderAnnotation(property) != null && orderKey(property) == null },
             )
@@ -213,13 +216,7 @@ internal class FlinktSymbolProcessor(
                     collectAwaitingAnnotations(declaration, into)
                 }
                 is KSPropertyDeclaration -> {
-                    val owner = declaration.parentDeclaration as? KSClassDeclaration
-                    val annotations = if (owner != null && isConstructorProperty(owner, declaration)) {
-                        constructorPropertyAnnotations(owner, declaration)
-                    } else {
-                        declaration.annotations
-                    }
-                    if (!declaration.hasAnnotation(PERSISTED_FIELD_ORDER) && annotations.any { it.isUnresolved() }) {
+                    if (!declaration.hasAnnotation(PERSISTED_FIELD_ORDER) && declaration.hasUnresolvedAnnotation()) {
                         into += declaration
                     }
                     declaration.getter?.let { collectAwaitingAnnotations(it, into) }
@@ -1025,20 +1022,6 @@ internal class FlinktSymbolProcessor(
     private fun isConstructorProperty(owner: KSClassDeclaration, property: KSPropertyDeclaration): Boolean =
         property.extensionReceiver == null &&
             constructorPropertyParameters(owner).any { propertyName(it) == property.simpleName.asString() }
-
-    /**
-     * The annotations on [property], one of [owner]'s [constructorProperties], and on the parameter that declares it.
-     * An annotation without a use-site target is on the one its type's targets select, which KSP can't tell while
-     * that type doesn't resolve.
-     */
-    private fun constructorPropertyAnnotations(
-        owner: KSClassDeclaration,
-        property: KSPropertyDeclaration,
-    ): Sequence<KSAnnotation> {
-        val parameter = constructorPropertyParameters(owner)
-            .firstOrNull { propertyName(it) == property.simpleName.asString() }
-        return property.annotations + parameter?.annotations.orEmpty()
-    }
 
     private fun orderAnnotation(property: KSPropertyDeclaration): KSAnnotation? =
         property.annotations.firstOrNull { it.qualifiedName() == PERSISTED_FIELD_ORDER }
