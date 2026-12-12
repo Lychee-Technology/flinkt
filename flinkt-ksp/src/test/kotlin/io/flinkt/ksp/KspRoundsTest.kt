@@ -353,6 +353,147 @@ class KspRoundsTest {
         assertFalse(File(result.workDir, "ksp/kotlin/com/example/Event_FlinktCodec.kt").exists())
     }
 
+    @Test
+    fun `an annotation through a typealias that a later round generates counts as the annotation it names`() {
+        // The first two rounds can't tell that @FT is @FlinkType or that @PO is @PersistedFieldOrder: the aliases
+        // come in the third, so every declaration that waits for them is deferred twice. @Marker turns out to be
+        // neither, on a record that was emitted before it resolved and on a property that waited for it.
+        val result = compileInRounds(
+            handWritten = """
+                package com.example
+
+                import io.flinkt.FlinkType
+
+                @FT
+                data class Hidden(val x: Long)
+
+                @FlinkType
+                @Marker
+                data class Marked(@property:Marker val id: Long)
+
+                @FlinkType
+                data class Holder(val hidden: Hidden, val count: Int)
+
+                @FlinkType
+                data class Outer(val holder: Holder)
+
+                @FlinkType
+                data class Pinned(@property:PO(1) val a: Int, @property:PO(0) val b: Int)
+
+                // Without a use-site target, the annotation is on the property only once its type resolves.
+                @FT
+                data class Unqualified(@PO(1) val a: Int, @PO(0) val b: Int)
+
+                @FlinkType
+                data class UnqualifiedKnown(@PO(1) val a: Int, @PO(0) val b: Int)
+            """,
+            rounds = listOf(
+                mapOf("Unrelated" to "package com.example\n\nclass Unrelated\n"),
+                mapOf(
+                    "Aliases" to """
+                        package com.example
+
+                        typealias FT = io.flinkt.FlinkType
+                        typealias PO = io.flinkt.PersistedFieldOrder
+
+                        annotation class Marker
+                    """,
+                ),
+            ),
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val marked = loader.loadClass("com.example.Marked").getConstructor(Long::class.javaPrimitiveType).newInstance(5L)
+        assertEquals("00 00 00 00 00 00 00 05", hex(serialize(codecFor(registry, loader, "com.example.Marked"), marked)))
+        val hidden = loader.loadClass("com.example.Hidden")
+        val holder = loader.loadClass("com.example.Holder")
+        val holderValue = holder.getConstructor(hidden, Int::class.javaPrimitiveType)
+            .newInstance(hidden.getConstructor(Long::class.javaPrimitiveType).newInstance(7L), 2)
+        val outerValue = loader.loadClass("com.example.Outer").getConstructor(holder).newInstance(holderValue)
+        val outerCodec = codecFor(registry, loader, "com.example.Outer")
+        assertEquals("00 00 00 00 00 00 00 07 00 00 00 02", hex(serialize(outerCodec, outerValue)))
+        assertEquals(outerValue, roundTrip(outerCodec, outerValue))
+
+        // Order 0 is b, so b comes first.
+        for (name in listOf("com.example.Pinned", "com.example.Unqualified", "com.example.UnqualifiedKnown")) {
+            val value = loader.loadClass(name)
+                .getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).newInstance(1, 2)
+            val codec = codecFor(registry, loader, name)
+            assertEquals("00 00 00 02 00 00 00 01", hex(serialize(codec, value)), name)
+            assertEquals(value, roundTrip(codec, value), name)
+        }
+    }
+
+    @Test
+    fun `validates a declaration whose annotation is a typealias that a later round generates`() {
+        val result = compileInRounds(
+            handWritten = """
+                package com.example
+
+                @FT
+                class NotData(val id: Long)
+
+                data class Plain(@property:PO(0) val x: Int)
+
+                @FT
+                data class Body(@property:PO(0) val id: Long) {
+                    @PO(1)
+                    val display: String get() = "#${'$'}id"
+                }
+
+                fun local() {
+                    @FT
+                    data class Local(val id: Long)
+                }
+            """,
+            rounds = listOf(
+                mapOf(
+                    "Aliases" to """
+                        package com.example
+
+                        typealias FT = io.flinkt.FlinkType
+                        typealias PO = io.flinkt.PersistedFieldOrder
+                    """,
+                ),
+            ),
+        ).assertFailure(
+            "com.example.NotData isn't a data class",
+            "@PersistedFieldOrder is on com.example.Plain.x, and com.example.Plain isn't a @FlinkType",
+            "@PersistedFieldOrder is on com.example.Body.display, which isn't a primary-constructor property",
+            "@FlinkType can't be applied to local class Local",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertEquals(4, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
+    fun `reports an annotation that no round resolves, on a record's property and on its field's type`() {
+        // Either may be an alias of one of Flinkt's annotations, so neither record gets a codec without it.
+        val result = KspTestSupport.compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+
+            @FlinkType
+            data class Tagged(@property:Missing(0) val a: Int, val b: Int)
+
+            @Unknown
+            data class Marked(val x: Long)
+
+            @FlinkType
+            data class HoldsMarked(val marked: Marked)
+            """,
+        ).assertFailure(
+            "com.example.Tagged.a: an annotation on it couldn't be resolved, so it can't be told from @PersistedFieldOrder",
+            "com.example.HoldsMarked.marked: com.example.Marked has an annotation that couldn't be resolved, so it " +
+                "can't be told from @FlinkType",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertFalse(File(result.workDir, "ksp/kotlin/com/example").exists())
+    }
+
     private val header = "package com.example\n\nimport io.flinkt.FlinkType\n\n"
 
     /** `Deep<i>` for each of [levels], each holding the next, the last holding `Deep<last>`. */

@@ -11,7 +11,10 @@ import com.google.devtools.ksp.symbol.ClassKind
 import com.google.devtools.ksp.symbol.KSAnnotated
 import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSClassDeclaration
+import com.google.devtools.ksp.symbol.KSDeclaration
+import com.google.devtools.ksp.symbol.KSDeclarationContainer
 import com.google.devtools.ksp.symbol.KSFile
+import com.google.devtools.ksp.symbol.KSFunctionDeclaration
 import com.google.devtools.ksp.symbol.KSPropertyDeclaration
 import com.google.devtools.ksp.symbol.KSValueParameter
 import com.google.devtools.ksp.symbol.Modifier
@@ -24,12 +27,17 @@ import com.google.devtools.ksp.symbol.Visibility
  * KSP may run [process] in several rounds, when another processor generates sources. Each round validates the
  * `@FlinkType` declarations that are new to it and emits their codecs. A declaration is deferred to the next round
  * while anything its codec depends on isn't resolvable yet, such as what another processor generates in a later
- * round ([unresolvedIn] lists what): a field's type, a supertype or a superclass's supertype, or a
- * `@PersistedFieldOrder` key. One that is still unresolvable after the last round fails. So is every declaration
- * that nests, at any depth, a record
+ * round ([unresolvedIn] lists what): a field's type, a supertype or a superclass's supertype, a `@PersistedFieldOrder`
+ * key, or an annotation that may turn out to be `@PersistedFieldOrder` or to make a field's type a `@FlinkType`. One
+ * that is still unresolvable after the last round fails. So is every declaration that nests, at any depth, a record
  * whose field isn't resolvable yet, because the type a later round generates may add levels below it or close a
  * cycle through it: a declaration's nesting is checked once, against a graph without unresolved edges. The module
  * registry lists every round's declarations, so it's emitted once, in [finish], after the last round.
+ *
+ * KSP offers a declaration again only if a processor deferred it, and finds an annotated declaration only once the
+ * annotation's type resolves. So each round also defers every class and property with an annotation whose type
+ * doesn't resolve yet ([awaitingAnnotations]): if a later round generates that type as a `typealias` of `@FlinkType`
+ * or `@PersistedFieldOrder`, the declaration is then processed like any other.
  *
  * Output incremental classification (recorded in `docs/architecture.md`):
  * - Per-type codec file (`<MangledName>_FlinktCodec.kt`): **isolating**, with only that declaration's own containing
@@ -53,6 +61,9 @@ internal class FlinktSymbolProcessor(
 
     /** What the records the last round deferred wait for, which [finish] reports if they're still deferred. */
     private var unresolved: List<String> = emptyList()
+
+    /** Paths of the files with a declaration that the last round deferred for an annotation that doesn't resolve yet. */
+    private var filesAwaitingAnnotations: Set<String> = emptySet()
 
     override fun process(resolver: Resolver): List<KSAnnotated> {
         if (!checkedKotlinVersion) {
@@ -105,6 +116,8 @@ internal class FlinktSymbolProcessor(
 
         if (hasErrors) return emptyList()
 
+        val awaiting = awaitingAnnotations(resolver)
+
         // Sort deterministically by JVM binary name so generated output is reproducible across builds.
         for (record in validRecords.sortedBy { it.binaryName }) {
             emitRecordCodec(record)
@@ -116,7 +129,7 @@ internal class FlinktSymbolProcessor(
                 codecSimpleName = record.codecSimpleName,
             )
         }
-        return deferred
+        return deferred + awaiting
     }
 
     /** Called once, after the last round, only if no round reported an error. */
@@ -131,7 +144,9 @@ internal class FlinktSymbolProcessor(
 
     /**
      * What makes [declaration] wait for a later round, described as the errors [finish] reports if it's never there:
-     * - a primary-constructor property type that doesn't resolve through its `typealias`es;
+     * - a primary-constructor property type that [unsettledType] describes;
+     * - an annotation on a primary-constructor property whose type doesn't resolve, which may be an alias of
+     *   `@PersistedFieldOrder`;
      * - a `@PersistedFieldOrder` whose `order` isn't an `Int` yet, as when it's a constant that doesn't resolve: the
      *   record has no layout until every key is known, and never falls back to constructor order;
      * - a supertype of it or of one of its superclasses that doesn't resolve through its `typealias`es.
@@ -140,9 +155,10 @@ internal class FlinktSymbolProcessor(
         val name = declaration.qualifiedName?.asString() ?: declaration.simpleName.asString()
         val properties = constructorProperties(declaration).flatMap { property ->
             val propertyName = "$name.${property.simpleName.asString()}"
-            val resolved = property.type.resolve().unwrapTypeAliases(resolver)
             listOfNotNull(
-                "$propertyName: ${describeType(resolved)} couldn't be resolved".takeIf { resolved.isError },
+                unsettledType(property, resolver)?.let { "$propertyName: $it" },
+                "$propertyName: an annotation on it couldn't be resolved, so it can't be told from @PersistedFieldOrder"
+                    .takeIf { constructorPropertyAnnotations(declaration, property).any { it.isUnresolved() } },
                 "$propertyName: the order of its @PersistedFieldOrder couldn't be resolved to an Int constant"
                     .takeIf { orderAnnotation(property) != null && orderKey(property) == null },
             )
@@ -152,6 +168,66 @@ internal class FlinktSymbolProcessor(
             "$name: $whose supertype ${describeType(type)} couldn't be resolved"
         }
         return properties + supertypes
+    }
+
+    /**
+     * Why the type of the primary-constructor property [property] can't be validated yet, or null if it can: it
+     * doesn't resolve, through its `typealias`es, or it's a class of this compilation that isn't a `@FlinkType` but
+     * has an annotation whose type doesn't resolve, which may be an alias of `@FlinkType`.
+     */
+    private fun unsettledType(property: KSPropertyDeclaration, resolver: Resolver): String? {
+        val resolved = property.type.resolve().unwrapTypeAliases(resolver)
+        if (resolved.isError) return "${describeType(resolved)} couldn't be resolved"
+        val declaration = resolved.declaration as? KSClassDeclaration ?: return null
+        if (declaration.containingFile == null || declaration.hasAnnotation(FLINK_TYPE)) return null
+        if (!declaration.hasUnresolvedAnnotation()) return null
+        return "${describeType(resolved)} has an annotation that couldn't be resolved, so it can't be told from @FlinkType"
+    }
+
+    /**
+     * The classes and properties, local ones included, that have an annotation whose type doesn't resolve yet and
+     * that this round didn't process as what it may turn out to be: a class without `@FlinkType`, and a property
+     * without `@PersistedFieldOrder`. Deferring them makes KSP offer them again in the next round, where
+     * `getSymbolsWithAnnotation` finds the ones whose annotation has become an alias of one of Flinkt's.
+     *
+     * It searches this round's new files and the files that held such a declaration last round, which KSP doesn't
+     * list as new again.
+     */
+    private fun awaitingAnnotations(resolver: Resolver): List<KSDeclaration> {
+        val earlier = if (filesAwaitingAnnotations.isEmpty()) {
+            emptySequence()
+        } else {
+            resolver.getAllFiles().filter { it.filePath in filesAwaitingAnnotations }
+        }
+        val awaiting = ArrayList<KSDeclaration>()
+        for (file in (resolver.getNewFiles() + earlier).distinctBy { it.filePath }) collectAwaitingAnnotations(file, awaiting)
+        filesAwaitingAnnotations = awaiting.mapNotNullTo(HashSet()) { it.containingFile?.filePath }
+        return awaiting
+    }
+
+    private fun collectAwaitingAnnotations(container: KSDeclarationContainer, into: MutableList<KSDeclaration>) {
+        for (declaration in container.declarations) {
+            when (declaration) {
+                is KSClassDeclaration -> {
+                    if (!declaration.hasAnnotation(FLINK_TYPE) && declaration.hasUnresolvedAnnotation()) into += declaration
+                    collectAwaitingAnnotations(declaration, into)
+                }
+                is KSPropertyDeclaration -> {
+                    val owner = declaration.parentDeclaration as? KSClassDeclaration
+                    val annotations = if (owner != null && isConstructorProperty(owner, declaration)) {
+                        constructorPropertyAnnotations(owner, declaration)
+                    } else {
+                        declaration.annotations
+                    }
+                    if (!declaration.hasAnnotation(PERSISTED_FIELD_ORDER) && annotations.any { it.isUnresolved() }) {
+                        into += declaration
+                    }
+                    declaration.getter?.let { collectAwaitingAnnotations(it, into) }
+                    declaration.setter?.let { collectAwaitingAnnotations(it, into) }
+                }
+                is KSFunctionDeclaration -> collectAwaitingAnnotations(declaration, into)
+            }
+        }
     }
 
     private fun checkMinimumKotlinVersion() {
@@ -562,13 +638,14 @@ internal class FlinktSymbolProcessor(
      * resolved once per round. Every walk is iterative and visits each declaration once, so no chain of declarations,
      * however long, overflows the processor's stack or cuts a search short.
      *
-     * A property whose type doesn't resolve yet is no edge, so the graph is complete only for the declarations that
-     * reach no such property: [nestingUnresolved] finds the others, which wait for a later round.
+     * A property whose type doesn't resolve yet, or may yet turn out to be a `@FlinkType` ([unsettledType]), is no
+     * edge, so the graph is complete only for the declarations that reach no such property: [nestingUnresolved] finds
+     * the others, which wait for a later round.
      */
     private inner class NestingGraph(private val resolver: Resolver) {
         private val edges = HashMap<String, List<KSClassDeclaration>>()
 
-        /** Binary names of the declarations whose edges [children] resolved with a property type that didn't resolve. */
+        /** Binary names of the declarations whose edges [children] resolved with a property type that isn't settled. */
         private val unresolved = HashSet<String>()
 
         /** Levels by binary name: 1 for a record without nested records, or [REACHES_CYCLE]. */
@@ -579,7 +656,7 @@ internal class FlinktSymbolProcessor(
             return edges.getOrPut(name) {
                 constructorProperties(declaration).mapNotNull { property ->
                     val resolved = property.type.resolve().unwrapTypeAliases(resolver)
-                    if (resolved.isError) unresolved += name
+                    if (unsettledType(property, resolver) != null) unresolved += name
                     if (resolved.isError || resolved.isMarkedNullable) return@mapNotNull null
                     val next = resolved.declaration as? KSClassDeclaration ?: return@mapNotNull null
                     next.takeIf {
@@ -948,6 +1025,20 @@ internal class FlinktSymbolProcessor(
     private fun isConstructorProperty(owner: KSClassDeclaration, property: KSPropertyDeclaration): Boolean =
         property.extensionReceiver == null &&
             constructorPropertyParameters(owner).any { propertyName(it) == property.simpleName.asString() }
+
+    /**
+     * The annotations on [property], one of [owner]'s [constructorProperties], and on the parameter that declares it.
+     * An annotation without a use-site target is on the one its type's targets select, which KSP can't tell while
+     * that type doesn't resolve.
+     */
+    private fun constructorPropertyAnnotations(
+        owner: KSClassDeclaration,
+        property: KSPropertyDeclaration,
+    ): Sequence<KSAnnotation> {
+        val parameter = constructorPropertyParameters(owner)
+            .firstOrNull { propertyName(it) == property.simpleName.asString() }
+        return property.annotations + parameter?.annotations.orEmpty()
+    }
 
     private fun orderAnnotation(property: KSPropertyDeclaration): KSAnnotation? =
         property.annotations.firstOrNull { it.qualifiedName() == PERSISTED_FIELD_ORDER }

@@ -24,6 +24,23 @@ internal fun KSAnnotated.hasAnnotation(qualifiedName: String): Boolean =
     annotations.any { it.qualifiedName() == qualifiedName }
 
 /**
+ * Whether one of [this]'s annotations has a type that doesn't resolve, through any `typealias`es. Such an annotation
+ * may be an alias of one of Flinkt's that another processor generates in a later round.
+ */
+internal fun KSAnnotated.hasUnresolvedAnnotation(): Boolean = annotations.any { it.isUnresolved() }
+
+internal fun KSAnnotation.isUnresolved(): Boolean {
+    var type = annotationType.resolve()
+    val seen = HashSet<String>()
+    while (!type.isError) {
+        val alias = type.declaration as? KSTypeAlias ?: return false
+        if (!seen.add(alias.qualifiedName?.asString() ?: alias.simpleName.asString())) return false
+        type = alias.type.resolve()
+    }
+    return true
+}
+
+/**
  * Whether [this] is declared in a function, a property accessor or an initializer, itself or one of its enclosing
  * classes. Such a class has no name that code outside its function can reference.
  */
