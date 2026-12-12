@@ -299,6 +299,60 @@ class KspCodecGenerationTest {
         assertEquals(10115, addressClass.getMethod("getZip").invoke(copiedShipping))
     }
 
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
+    fun `copy isolates a var constructor property that shares its name with a member extension property`(
+        compiler: KotlinCompiler,
+    ) {
+        val result = compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class Count(var count: Int) {
+                val String.count: Long get() = length.toLong()
+            }
+
+            // The extension is declared first, and its type isn't the field's.
+            @FlinkType
+            data class Pinned(
+                @property:PersistedFieldOrder(order = 1) var a: Int,
+                @property:PersistedFieldOrder(order = 0) val b: Int,
+            ) {
+                val String.a: String get() = this
+                val Int.b: String get() = toString()
+            }
+            """,
+            compiler,
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val int = Int::class.javaPrimitiveType
+        val countClass = loader.loadClass("com.example.Count")
+        val count = countClass.getConstructor(int).newInstance(1)
+        val countCodec = codecFor(registry, loader, "com.example.Count")
+        val copied = countCodec.copy(count)
+        assertNotSame(count, copied)
+        countClass.getMethod("setCount", int).invoke(count, 9)
+        assertEquals("Count(count=1)", copied.toString())
+        assertEquals("00 00 00 01", hex(serialize(countCodec, copied)))
+        assertEquals("00 00 00 09", hex(serialize(countCodec, count)))
+
+        val pinnedClass = loader.loadClass("com.example.Pinned")
+        val pinned = pinnedClass.getConstructor(int, int).newInstance(1, 2)
+        val pinnedCodec = codecFor(registry, loader, "com.example.Pinned")
+        assertEquals("00 00 00 02 00 00 00 01", hex(serialize(pinnedCodec, pinned)))
+        assertEquals(pinned, roundTrip(pinnedCodec, pinned))
+        val pinnedCopy = pinnedCodec.copy(pinned)
+        assertNotSame(pinned, pinnedCopy)
+        pinnedClass.getMethod("setA", int).invoke(pinned, 9)
+        assertEquals("Pinned(a=1, b=2)", pinnedCopy.toString())
+    }
+
     @Test
     fun `records reached through converging paths share one codec per resolution`() {
         // Top holds Left and Right, which both hold Shared. Below them, a ladder of 25 levels in which both records of

@@ -76,6 +76,37 @@ class KspDiagnosticsTest {
     }
 
     @Test
+    fun `tells a member extension property from the constructor property of its name`() {
+        // Each extension shares its name with a constructor property, which it must not stand in for.
+        val code = """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class DelegatedExtension(val cached: Long) {
+                val String.cached: Int by lazy { 1 }
+            }
+
+            @FlinkType
+            data class OrderedExtension(val id: Long) {
+                @PersistedFieldOrder(order = 0)
+                val String.id: Int get() = length
+            }
+        """.trimIndent()
+
+        val result = compileSingle(code).assertFailure("delegated property", "@PersistedFieldOrder")
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertErrorContaining(result, "com.example.DelegatedExtension.cached is a delegated property")
+        assertErrorContaining(
+            result,
+            "@PersistedFieldOrder is on com.example.OrderedExtension.id, which isn't a primary-constructor property",
+        )
+        assertEquals(2, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
     fun `rejects state inherited through a typealias, directly or through an intermediate superclass`() {
         val code = """
             package com.example

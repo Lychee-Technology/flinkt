@@ -12,6 +12,7 @@ import com.google.devtools.ksp.symbol.KSAnnotated
 import com.google.devtools.ksp.symbol.KSClassDeclaration
 import com.google.devtools.ksp.symbol.KSFile
 import com.google.devtools.ksp.symbol.KSPropertyDeclaration
+import com.google.devtools.ksp.symbol.KSValueParameter
 import com.google.devtools.ksp.symbol.Modifier
 import com.google.devtools.ksp.symbol.Visibility
 
@@ -163,7 +164,7 @@ internal class FlinktSymbolProcessor(
                 "$name, the property of a value class, which is persisted as its underlying value and has no field order"
             owner.classKind != ClassKind.CLASS || Modifier.DATA !in owner.modifiers ->
                 "$name, and ${owner.qualifiedName?.asString()} isn't a record, whose properties are its fields"
-            constructorProperties(owner).none { it.simpleName.asString() == property.simpleName.asString() } ->
+            !isConstructorProperty(owner, property) ->
                 "$name, which isn't a primary-constructor property, so it isn't persisted"
             else -> return true
         }
@@ -250,12 +251,11 @@ internal class FlinktSymbolProcessor(
         }
 
         val ctorProps = constructorProperties(declaration)
-        val ctorPropNames = ctorProps.mapTo(HashSet()) { it.simpleName.asString() }
 
         // Check body properties: reject backing fields, lateinit, and delegated properties; allow computed getters.
         for (property in declaration.getDeclaredProperties()) {
             val propName = property.simpleName.asString()
-            if (propName in ctorPropNames) continue
+            if (isConstructorProperty(declaration, property)) continue
             when {
                 property.isDelegated() -> {
                     logger.error(
@@ -882,13 +882,33 @@ internal class FlinktSymbolProcessor(
         }
     }
 
+    /**
+     * The properties that the `val` and `var` parameters of [declaration]'s primary constructor declare, in
+     * constructor order. A class's properties without an extension receiver have distinct names, so the name finds
+     * the one a parameter declares. A member extension property may share that name, and is never one of them.
+     */
     private fun constructorProperties(declaration: KSClassDeclaration): List<KSPropertyDeclaration> {
-        val paramNames = declaration.primaryConstructor?.parameters.orEmpty()
-            .filter { it.isVal || it.isVar }
-            .mapNotNull { it.name?.asString() }
-        val declared = declaration.getDeclaredProperties().associateBy { it.simpleName.asString() }
-        return paramNames.mapNotNull { declared[it] }
+        val declared = declaration.getDeclaredProperties()
+            .filter { it.extensionReceiver == null }
+            .associateBy { it.simpleName.asString() }
+        return constructorPropertyParameters(declaration).mapNotNull { declared[propertyName(it)] }
     }
+
+    /**
+     * The name of the property that [parameter], a `val` or `var` constructor parameter, declares. It's the
+     * parameter's name, except that KSP 2.3.13 names a parameter written `` `_` `` `<unused var>`, the compiler's name
+     * for an unused `_`, while its property is `_`.
+     */
+    private fun propertyName(parameter: KSValueParameter): String? =
+        parameter.name?.asString()?.let { if (it == UNUSED_PARAMETER_NAME) "_" else it }
+
+    private fun constructorPropertyParameters(declaration: KSClassDeclaration): List<KSValueParameter> =
+        declaration.primaryConstructor?.parameters.orEmpty().filter { it.isVal || it.isVar }
+
+    /** Whether [property], a property that [owner] declares, is one of its [constructorProperties]. */
+    private fun isConstructorProperty(owner: KSClassDeclaration, property: KSPropertyDeclaration): Boolean =
+        property.extensionReceiver == null &&
+            constructorPropertyParameters(owner).any { propertyName(it) == property.simpleName.asString() }
 
     private fun orderKey(property: KSPropertyDeclaration): Int? =
         property.annotations
@@ -961,6 +981,9 @@ internal class FlinktSymbolProcessor(
         const val ORDER_RULE: String = "@PersistedFieldOrder orders the primary-constructor properties of a @FlinkType record"
         /** The persisted format's nesting budget, one level per record (docs/persisted-format.md). */
         const val MAX_NESTING_LEVELS: Int = 64
+
+        /** What KSP names a parameter that is written `` `_` ``. */
+        const val UNUSED_PARAMETER_NAME: String = "<unused var>"
 
         /** [NestingGraph.levels] of a declaration that reaches a cycle. */
         const val REACHES_CYCLE: Int = -1
