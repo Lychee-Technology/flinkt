@@ -56,29 +56,36 @@ internal fun KSClassDeclaration.kotlinReference(): String {
  *
  * Uses an injective encoding over nesting segments (`_` -> `_0`, non-alphanumeric -> `_x<hex>_`, nesting `.` -> `_1`),
  * so `Outer.Inner` (`Outer_1Inner_FlinktCodec`) and `Outer_1Inner` (`Outer_01Inner_FlinktCodec`) can never collide,
- * while typical top-level names stay readable (`User_FlinktCodec`).
+ * while typical top-level names stay readable (`User_FlinktCodec`). A digit that would start the name is encoded like
+ * a non-alphanumeric character, so the name is a Kotlin identifier that needs no backticks, whatever the class is
+ * called: ``class `2D` `` gets `_x0032_D_FlinktCodec`, which no other name encodes to, because `_x` is only ever
+ * written for an encoded character.
  */
 internal fun KSClassDeclaration.codecSimpleName(): String {
-    val mangled = nestedName().split('.').joinToString("_1") { segment ->
+    val mangled = nestedName().split('.').withIndex().joinToString("_1") { (index, segment) ->
         buildString(segment.length) {
-            for (ch in segment) {
+            for ((position, ch) in segment.withIndex()) {
                 when {
                     ch == '_' -> append("_0")
+                    ch in '0'..'9' && index == 0 && position == 0 -> appendEncoded(ch)
                     ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' -> append(ch)
-                    else -> {
-                        append("_x")
-                        val code = ch.code
-                        append(HEX_DIGITS[(code ushr 12) and 0xf])
-                        append(HEX_DIGITS[(code ushr 8) and 0xf])
-                        append(HEX_DIGITS[(code ushr 4) and 0xf])
-                        append(HEX_DIGITS[code and 0xf])
-                        append('_')
-                    }
+                    else -> appendEncoded(ch)
                 }
             }
         }
     }
     return "${mangled}_FlinktCodec"
+}
+
+/** Appends [ch] as `_x<hex>_`, its UTF-16 code unit in four hex digits. */
+private fun StringBuilder.appendEncoded(ch: Char) {
+    val code = ch.code
+    append("_x")
+    append(HEX_DIGITS[(code ushr 12) and 0xf])
+    append(HEX_DIGITS[(code ushr 8) and 0xf])
+    append(HEX_DIGITS[(code ushr 4) and 0xf])
+    append(HEX_DIGITS[code and 0xf])
+    append('_')
 }
 
 /**
@@ -191,9 +198,12 @@ internal fun describeType(type: KSType): String {
     return name + args + if (type.isMarkedNullable) "?" else ""
 }
 
-/** Escapes a Kotlin identifier with backticks if it is a hard keyword or not a plain identifier. */
+/**
+ * Escapes a Kotlin identifier with backticks if it is a hard keyword, a name of underscores only, which Kotlin
+ * reserves, or not a plain identifier.
+ */
 internal fun identifier(name: String): String =
-    if (name in HARD_KEYWORDS || !IDENTIFIER.matches(name)) "`$name`" else name
+    if (name in HARD_KEYWORDS || name.all { it == '_' } || !IDENTIFIER.matches(name)) "`$name`" else name
 
 /** Escapes each segment of a dot-separated qualified name. */
 internal fun qualified(name: String): String = name.split('.').joinToString(".", transform = ::identifier)

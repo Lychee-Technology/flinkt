@@ -447,6 +447,7 @@ internal class FlinktSymbolProcessor(
             }
             else -> return FieldKind.NestedRecord(
                 declaration = fieldDecl,
+                packageName = fieldDecl.packageName.asString(),
                 binaryName = fieldDecl.binaryName(),
                 kotlinReference = fieldDecl.kotlinReference(),
             )
@@ -707,6 +708,16 @@ internal class FlinktSymbolProcessor(
             .distinctBy { it.binaryName }
         val nestedCodecSlot = nestedTypes.withIndex().associate { (i, nested) -> nested.binaryName to "_c$i" }
         val hasNested = nestedTypes.isNotEmpty()
+        // A named package can name a class of the unnamed package only through an import. The import has an alias,
+        // which no other name in the file can hide, and an explicit import wins over the package's own declarations.
+        val rootImports = if (record.packageName.isEmpty()) {
+            emptyMap()
+        } else {
+            nestedTypes.filter { it.packageName.isEmpty() }
+                .withIndex()
+                .associate { (i, nested) -> nested.binaryName to "_flinktType$i" }
+        }
+        fun reference(nested: FieldKind.NestedRecord): String = rootImports[nested.binaryName] ?: nested.kotlinReference
         val isDeeplyImmutable = !hasNested && record.constructorFields.none { it.isVar }
 
         val source = buildString {
@@ -715,7 +726,12 @@ internal class FlinktSymbolProcessor(
                 append("package ").append(qualified(record.packageName)).append("\n\n")
             }
             if (hasNested) {
-                append("import io.flinkt.codec.codec as _flinktCodec\n\n")
+                append("import io.flinkt.codec.codec as _flinktCodec\n")
+                for (nested in nestedTypes) {
+                    val alias = rootImports[nested.binaryName] ?: continue
+                    append("import ").append(nested.kotlinReference).append(" as ").append(alias).append("\n")
+                }
+                append("\n")
             }
 
             val ref = record.kotlinReference
@@ -731,7 +747,7 @@ internal class FlinktSymbolProcessor(
                 append("internal class ").append(record.codecSimpleName).append("(\n")
                 for ((index, nested) in nestedTypes.withIndex()) {
                     append("    private val _c").append(index)
-                        .append(": io.flinkt.codec.GeneratedCodec<").append(nested.kotlinReference).append(">,\n")
+                        .append(": io.flinkt.codec.GeneratedCodec<").append(reference(nested)).append(">,\n")
                 }
                 append(") : io.flinkt.codec.GeneratedCodec<").append(ref).append("> {\n")
             }
@@ -800,7 +816,7 @@ internal class FlinktSymbolProcessor(
                     .append(ref).append("> =\n")
                 append("            ").append(record.codecSimpleName).append("(\n")
                 for (nested in nestedTypes) {
-                    append("                context._flinktCodec<").append(nested.kotlinReference).append(">(),\n")
+                    append("                context._flinktCodec<").append(reference(nested)).append(">(),\n")
                 }
                 append("            )\n")
                 append("    }\n")
@@ -961,6 +977,7 @@ internal class FlinktSymbolProcessor(
         class Scalar(val scalar: ScalarKind) : FieldKind()
         class NestedRecord(
             val declaration: KSClassDeclaration,
+            val packageName: String,
             val binaryName: String,
             val kotlinReference: String,
         ) : FieldKind()

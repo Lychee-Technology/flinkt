@@ -301,6 +301,114 @@ class KspCodecGenerationTest {
 
     @ParameterizedTest
     @EnumSource(KotlinCompiler::class)
+    fun `a record in a named package nests records of the root package, top-level and nested`(compiler: KotlinCompiler) {
+        val result = compile(
+            compiler,
+            SourceFile(
+                "Root.kt",
+                """
+                import io.flinkt.FlinkType
+
+                @FlinkType
+                data class Root(val n: Int)
+
+                class RootOuter {
+                    @FlinkType
+                    data class Part(var m: Int)
+                }
+                """.trimIndent() + "\n",
+            ),
+            SourceFile(
+                "sample/Wrapper.kt",
+                """
+                package sample
+
+                import Root
+                import RootOuter
+                import io.flinkt.FlinkType
+
+                // A same-package class named like the root-package record, which the generated import must win over.
+                class _flinktType0
+
+                @FlinkType
+                data class Wrapper(val nested: Root, val part: RootOuter.Part, val again: Root)
+                """.trimIndent() + "\n",
+            ),
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val root = loader.loadClass("Root")
+        val part = loader.loadClass("RootOuter\$Part")
+        val rootValue = root.getConstructor(Int::class.javaPrimitiveType).newInstance(1)
+        val partValue = part.getConstructor(Int::class.javaPrimitiveType).newInstance(2)
+        val wrapper = loader.loadClass("sample.Wrapper").getConstructor(root, part, root)
+            .newInstance(rootValue, partValue, root.getConstructor(Int::class.javaPrimitiveType).newInstance(3))
+        val codec = codecFor(registry, loader, "sample.Wrapper")
+        assertEquals("00 00 00 01 00 00 00 02 00 00 00 03", hex(serialize(codec, wrapper)))
+        assertEquals(wrapper, roundTrip(codec, wrapper))
+
+        val copied = codec.copy(wrapper)
+        part.getMethod("setM", Int::class.javaPrimitiveType).invoke(partValue, 9)
+        assertEquals("00 00 00 01 00 00 00 02 00 00 00 03", hex(serialize(codec, copied)))
+    }
+
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
+    fun `names that need backticks compile in generated code, as a class, a nested class, a package and a property`(
+        compiler: KotlinCompiler,
+    ) {
+        val result = compile(
+            compiler,
+            SourceFile(
+                "com/example/Escaped.kt",
+                """
+                package com.example.`in`
+
+                import io.flinkt.FlinkType
+
+                @FlinkType
+                data class `2DPoint`(val x: Int, val y: Int)
+
+                // Named as `2DPoint`'s codec would be if the leading digit were written as it is.
+                @FlinkType
+                data class _x0032_DPoint(val x: Int)
+
+                class Outer {
+                    @FlinkType
+                    data class `2D`(val `__`: Long, val `_`: Int, val `class`: Int, val `a b`: Int)
+                }
+
+                @FlinkType
+                data class Holder(val `1st`: `2DPoint`, val `2nd`: Outer.`2D`)
+                """.trimIndent() + "\n",
+            ),
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val int = Int::class.javaPrimitiveType
+        val point = loader.loadClass("com.example.in.2DPoint")
+        val nested = loader.loadClass("com.example.in.Outer\$2D")
+        val pointValue = point.getConstructor(int, int).newInstance(1, 2)
+        val nestedValue = nested.getConstructor(Long::class.javaPrimitiveType, int, int, int).newInstance(3L, 4, 5, 6)
+        val holder = loader.loadClass("com.example.in.Holder").getConstructor(point, nested).newInstance(pointValue, nestedValue)
+
+        val holderCodec = codecFor(registry, loader, "com.example.in.Holder")
+        assertEquals(
+            "00 00 00 01 00 00 00 02 00 00 00 00 00 00 00 03 00 00 00 04 00 00 00 05 00 00 00 06",
+            hex(serialize(holderCodec, holder)),
+        )
+        assertEquals(holder, roundTrip(holderCodec, holder))
+
+        val other = loader.loadClass("com.example.in._x0032_DPoint").getConstructor(int).newInstance(7)
+        val otherCodec = codecFor(registry, loader, "com.example.in._x0032_DPoint")
+        assertEquals("00 00 00 07", hex(serialize(otherCodec, other)))
+        assertEquals(other, roundTrip(otherCodec, other))
+    }
+
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
     fun `copy isolates a var constructor property that shares its name with a member extension property`(
         compiler: KotlinCompiler,
     ) {
