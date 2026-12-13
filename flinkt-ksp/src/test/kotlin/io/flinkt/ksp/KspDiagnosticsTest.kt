@@ -107,6 +107,29 @@ class KspDiagnosticsTest {
     }
 
     @Test
+    fun `tells a property with context parameters from the constructor property of its name`() {
+        // Kotlin allows neither a backing field nor a delegate on such a property, so only a field order can be wrong.
+        val code = """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class OrderedContextual(var id: Long) {
+                @PersistedFieldOrder(order = 0)
+                context(s: String) val id: Int get() = s.length
+            }
+        """.trimIndent()
+
+        val result = compileSingle(code).assertFailure(
+            "@PersistedFieldOrder is on com.example.OrderedContextual.id, which isn't a primary-constructor property",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertEquals(1, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
     fun `rejects a @FlinkType class that is local to a function, and a field order in one`() {
         val code = """
             package com.example

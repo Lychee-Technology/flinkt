@@ -1017,15 +1017,25 @@ internal class FlinktSymbolProcessor(
 
     /**
      * The properties that the `val` and `var` parameters of [declaration]'s primary constructor declare, in
-     * constructor order. A class's properties without an extension receiver have distinct names, so the name finds
-     * the one a parameter declares. A member extension property may share that name, and is never one of them.
+     * constructor order: for each parameter, the property of its name that [canBeConstructorProperty].
      */
     private fun constructorProperties(declaration: KSClassDeclaration): List<KSPropertyDeclaration> {
         val declared = declaration.getDeclaredProperties()
-            .filter { it.extensionReceiver == null }
+            .filter { it.canBeConstructorProperty() }
             .associateBy { it.simpleName.asString() }
         return constructorPropertyParameters(declaration).mapNotNull { declared[propertyName(it)] }
     }
+
+    /**
+     * Whether a constructor parameter can have declared [this]: it has no extension receiver, and it has a backing
+     * field, which a constructor property always has.
+     *
+     * A class can declare other properties of a constructor property's name: a member extension, and a property with
+     * context parameters, which KSP 2.3.13 doesn't tell from one without, because it lists no context parameters and
+     * no receiver for it. Kotlin gives neither of them a backing field or, for one with context parameters, a
+     * delegate, so among the properties of one name only the constructor's has a backing field.
+     */
+    private fun KSPropertyDeclaration.canBeConstructorProperty(): Boolean = extensionReceiver == null && hasBackingField
 
     /**
      * The name of the property that [parameter], a `val` or `var` constructor parameter, declares. It's the
@@ -1040,7 +1050,7 @@ internal class FlinktSymbolProcessor(
 
     /** Whether [property], a property that [owner] declares, is one of its [constructorProperties]. */
     private fun isConstructorProperty(owner: KSClassDeclaration, property: KSPropertyDeclaration): Boolean =
-        property.extensionReceiver == null &&
+        property.canBeConstructorProperty() &&
             constructorPropertyParameters(owner).any { propertyName(it) == property.simpleName.asString() }
 
     private fun orderAnnotation(property: KSPropertyDeclaration): KSAnnotation? =

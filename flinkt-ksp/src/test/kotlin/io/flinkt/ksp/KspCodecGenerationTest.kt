@@ -19,6 +19,7 @@ import java.io.File
 import java.time.Duration
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
@@ -452,6 +453,63 @@ class KspCodecGenerationTest {
         assertEquals("00 00 00 09", hex(serialize(countCodec, count)))
 
         val pinnedClass = loader.loadClass("com.example.Pinned")
+        val pinned = pinnedClass.getConstructor(int, int).newInstance(1, 2)
+        val pinnedCodec = codecFor(registry, loader, "com.example.Pinned")
+        assertEquals("00 00 00 02 00 00 00 01", hex(serialize(pinnedCodec, pinned)))
+        assertEquals(pinned, roundTrip(pinnedCodec, pinned))
+        val pinnedCopy = pinnedCodec.copy(pinned)
+        assertNotSame(pinned, pinnedCopy)
+        pinnedClass.getMethod("setA", int).invoke(pinned, 9)
+        assertEquals("Pinned(a=1, b=2)", pinnedCopy.toString())
+    }
+
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
+    fun `copy isolates a var constructor property that shares its name with a property with context parameters`(
+        compiler: KotlinCompiler,
+    ) {
+        // KSP 2.3.13 lists such a property like the constructor's: without a receiver or context parameters.
+        val result = compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class Counter(var count: Int) {
+                context(s: String) val count: Int get() = s.length
+            }
+
+            @FlinkType
+            data class Pinned(
+                @property:PersistedFieldOrder(order = 1) var a: Int,
+                @property:PersistedFieldOrder(order = 0) var b: Int,
+            ) {
+                context(s: String) val a: Int get() = s.length
+                context(s: String) val b: Int get() = s.length
+                context(s: String, n: Int) val b: Int get() = s.length + n
+            }
+            """,
+            compiler,
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val int = Int::class.javaPrimitiveType
+        val counterClass = loader.loadClass("com.example.Counter")
+        val counter = counterClass.getConstructor(int).newInstance(1)
+        val counterCodec = codecFor(registry, loader, "com.example.Counter")
+        val copied = counterCodec.copy(counter)
+        assertNotSame(counter, copied)
+        counterClass.getMethod("setCount", int).invoke(counter, 9)
+        assertEquals("Counter(count=1)", copied.toString())
+        assertEquals("00 00 00 01", hex(serialize(counterCodec, copied)))
+        assertEquals("00 00 00 09", hex(serialize(counterCodec, counter)))
+
+        val pinnedClass = loader.loadClass("com.example.Pinned")
+        val schema = assertInstanceOf(RecordSchema::class.java, registry.declaration(pinnedClass)!!.schema)
+        assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name })
         val pinned = pinnedClass.getConstructor(int, int).newInstance(1, 2)
         val pinnedCodec = codecFor(registry, loader, "com.example.Pinned")
         assertEquals("00 00 00 02 00 00 00 01", hex(serialize(pinnedCodec, pinned)))
