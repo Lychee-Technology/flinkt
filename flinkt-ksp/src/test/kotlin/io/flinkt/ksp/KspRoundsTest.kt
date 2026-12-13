@@ -451,6 +451,93 @@ class KspRoundsTest {
     }
 
     @Test
+    fun `a field order that is known waits for its class's annotation, which a later round generates as an alias`() {
+        val result = compileInRounds(
+            handWritten = """
+                package com.example
+
+                import io.flinkt.PersistedFieldOrder
+
+                @FT
+                data class Event(
+                    @property:PersistedFieldOrder(1) val a: Int,
+                    @property:PersistedFieldOrder(0) val b: Int,
+                )
+            """,
+            rounds = listOf(
+                mapOf("Unrelated" to "package com.example\n\nclass Unrelated\n"),
+                mapOf("Aliases" to "package com.example\n\ntypealias FT = io.flinkt.FlinkType\n"),
+            ),
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val event = loader.loadClass("com.example.Event")
+        val schema = assertInstanceOf(RecordSchema::class.java, registry.declaration(event)!!.schema)
+        assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name })
+        val value = event.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).newInstance(1, 2)
+        val codec = codecFor(registry, loader, "com.example.Event")
+        assertEquals("00 00 00 02 00 00 00 01", hex(serialize(codec, value)))
+        assertEquals(value, roundTrip(codec, value))
+    }
+
+    @Test
+    fun `checks a known field order's target once its class's annotation resolves`() {
+        // @FT turns out to be @FlinkType and @Other doesn't, so each order is checked as on any class of that kind.
+        val result = compileInRounds(
+            handWritten = """
+                package com.example
+
+                import io.flinkt.PersistedFieldOrder
+
+                @Other
+                data class Plain(@property:PersistedFieldOrder(0) val x: Int)
+
+                @FT
+                data class Body(@property:PersistedFieldOrder(0) val id: Long) {
+                    @PersistedFieldOrder(1)
+                    val display: String get() = "#${'$'}id"
+                }
+            """,
+            rounds = listOf(
+                mapOf(
+                    "Aliases" to """
+                        package com.example
+
+                        typealias FT = io.flinkt.FlinkType
+
+                        annotation class Other
+                    """,
+                ),
+            ),
+        ).assertFailure(
+            "@PersistedFieldOrder is on com.example.Plain.x, and com.example.Plain isn't a @FlinkType",
+            "@PersistedFieldOrder is on com.example.Body.display, which isn't a primary-constructor property",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertEquals(2, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
+    fun `reports a known field order whose class has an annotation that no round resolves`() {
+        val result = KspTestSupport.compileSingle(
+            """
+            package com.example
+
+            import io.flinkt.PersistedFieldOrder
+
+            @Missing
+            data class Plain(@property:PersistedFieldOrder(0) val x: Int)
+            """,
+        ).assertFailure(
+            "com.example.Plain.x: an annotation on com.example.Plain couldn't be resolved, so it can't be told from " +
+                "the @FlinkType that a property with @PersistedFieldOrder needs on its class",
+        )
+        assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+        assertEquals(1, result.errors.size, result.errors.joinToString("\n"))
+    }
+
+    @Test
     fun `an annotation through a typealias that a later round generates counts as the annotation it names`() {
         // The first two rounds can't tell that @FT is @FlinkType or that @PO is @PersistedFieldOrder: the aliases
         // come in the third, so every declaration that waits for them is deferred twice. @Marker turns out to be

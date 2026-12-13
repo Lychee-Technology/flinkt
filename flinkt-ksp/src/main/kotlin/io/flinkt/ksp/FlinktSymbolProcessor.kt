@@ -43,7 +43,8 @@ import com.google.devtools.ksp.symbol.Visibility
  * KSP offers a declaration again only if a processor deferred it, and finds an annotated declaration only once the
  * annotation's type resolves. So each round also defers every class and property with an annotation whose type
  * doesn't resolve yet ([awaitingAnnotations]): if a later round generates that type as a `typealias` of `@FlinkType`
- * or `@PersistedFieldOrder`, the declaration is then processed like any other.
+ * or `@PersistedFieldOrder`, the declaration is then processed like any other. A `@PersistedFieldOrder` on a
+ * property of such a class waits with it, because its target can't be checked before the class's annotation resolves.
  *
  * Output incremental classification (recorded in `docs/architecture.md`):
  * - Per-type codec file (`<MangledName>_FlinktCodec.kt`): **isolating**, with only that declaration's own containing
@@ -66,7 +67,7 @@ internal class FlinktSymbolProcessor(
      */
     private var records: List<GeneratedRecord> = emptyList()
 
-    /** What the records the last round deferred wait for, which [finish] reports if they're still deferred. */
+    /** What the declarations the last round deferred wait for, which [finish] reports if they're still deferred. */
     private var unresolved: List<String> = emptyList()
 
     /** Paths of the files with a declaration that the last round deferred for an annotation that doesn't resolve yet. */
@@ -82,8 +83,17 @@ internal class FlinktSymbolProcessor(
         // KSP lists the declarations that are statements of a function's or an accessor's body, and none in a lambda,
         // a nested block, an initializer or an init block.
         var hasErrors = false
+        val deferred = mutableListOf<KSAnnotated>()
+        val unresolvedNow = mutableListOf<String>()
         for (symbol in resolver.getSymbolsWithAnnotation(PERSISTED_FIELD_ORDER, inDepth = true)) {
-            if (!validatePersistedFieldOrderTarget(symbol)) hasErrors = true
+            when (val target = checkPersistedFieldOrderTarget(symbol)) {
+                OrderTarget.Valid -> {}
+                OrderTarget.Invalid -> hasErrors = true
+                is OrderTarget.Waits -> {
+                    deferred += symbol
+                    unresolvedNow += target.reason
+                }
+            }
         }
 
         // In a later round, KSP lists only the declarations of newly generated files and the ones deferred last round.
@@ -95,8 +105,6 @@ internal class FlinktSymbolProcessor(
         val nestsUnresolved = graph.nestingUnresolved(
             annotated.filterIsInstance<KSClassDeclaration>().filterNot { it.isLocalClass() },
         )
-        val deferred = mutableListOf<KSAnnotated>()
-        val unresolvedNow = mutableListOf<String>()
         val ready = annotated.filter { symbol ->
             val declaration = symbol as? KSClassDeclaration ?: return@filter true
             // Rejected whatever it waits for.
@@ -287,16 +295,21 @@ internal class FlinktSymbolProcessor(
     }
 
     /**
-     * Checks that every `@PersistedFieldOrder` sits on a primary-constructor property of a `@FlinkType` record.
-     * Returns `true` if valid, `false` if an error was logged.
+     * Checks that [symbol], which KSP lists for `@PersistedFieldOrder`, is a primary-constructor property of a
+     * `@FlinkType` record, and logs an error if it isn't. The check waits for a later round while an annotation on the
+     * property's class doesn't resolve, because it may be an alias of `@FlinkType` that the round generates.
      */
-    private fun validatePersistedFieldOrderTarget(symbol: KSAnnotated): Boolean {
+    private fun checkPersistedFieldOrderTarget(symbol: KSAnnotated): OrderTarget {
         val property = symbol as? KSPropertyDeclaration
         val owner = property?.parentDeclaration as? KSClassDeclaration
         val ownerName = owner?.let { it.qualifiedName?.asString() ?: it.simpleName.asString() }
         val name = property?.let { (ownerName?.let { "$it." } ?: "") + it.simpleName.asString() }
         val problem = when {
             property == null || owner == null -> "${name ?: "a declaration"}, which isn't a property of a class"
+            !owner.hasAnnotation(FLINK_TYPE) && owner.hasUnresolvedAnnotation() -> return OrderTarget.Waits(
+                "$name: an annotation on $ownerName couldn't be resolved, so it can't be told from the @FlinkType " +
+                    "that a property with @PersistedFieldOrder needs on its class",
+            )
             !owner.hasAnnotation(FLINK_TYPE) -> "$name, and $ownerName isn't a @FlinkType"
             Modifier.VALUE in owner.modifiers || Modifier.INLINE in owner.modifiers ->
                 "$name, the property of a value class, which is persisted as its underlying value and has no field order"
@@ -304,10 +317,10 @@ internal class FlinktSymbolProcessor(
                 "$name, and $ownerName isn't a record, whose properties are its fields"
             !isConstructorProperty(owner, property) ->
                 "$name, which isn't a primary-constructor property, so it isn't persisted"
-            else -> return true
+            else -> return OrderTarget.Valid
         }
         logger.error("@PersistedFieldOrder is on $problem. $ORDER_RULE", symbol)
-        return false
+        return OrderTarget.Invalid
     }
 
     private fun validateRecord(symbol: KSAnnotated, resolver: Resolver, graph: NestingGraph): ValidatedRecord? {
@@ -1129,6 +1142,17 @@ internal class FlinktSymbolProcessor(
         val codecSimpleName: String,
         val codecSource: String,
     )
+
+    /** What [checkPersistedFieldOrderTarget] found of a symbol that KSP lists for `@PersistedFieldOrder`. */
+    private sealed class OrderTarget {
+        object Valid : OrderTarget()
+
+        /** An error was logged. */
+        object Invalid : OrderTarget()
+
+        /** The check waits for a later round. [reason] is the error [finish] reports if it still waits then. */
+        class Waits(val reason: String) : OrderTarget()
+    }
 
     private class ValidatedField(
         val property: KSPropertyDeclaration,
