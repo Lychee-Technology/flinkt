@@ -788,6 +788,17 @@ internal class FlinktSymbolProcessor(
 
     private fun KSClassDeclaration.displayName(): String = qualifiedName?.asString() ?: binaryName()
 
+    /**
+     * Writes [record]'s codec.
+     *
+     * It names every class and function it uses through an import with an alias: the record and its nested records
+     * ([TYPE_ALIAS]), and what it uses of Flinkt, the JDK and the standard library ([Import]). Where a qualified name
+     * is used, its first segment can resolve to something other than its package. In `deserialize(input)`,
+     * `input.events.Event(…)` looks `events` up on the parameter, and in a package that declares a `val io`,
+     * `io.flinkt.codec.RecordFormat` looks `flinkt` up on that property. An import is resolved from the root package
+     * alone, an explicit import wins over the package's own declarations, and generated code declares nothing with an
+     * alias's name. An import is also the only way a named package can name a class of the unnamed package.
+     */
     private fun emitRecordCodec(record: ValidatedRecord) {
         val nestedTypes = record.persistedFields
             .map { it.kind }
@@ -795,16 +806,7 @@ internal class FlinktSymbolProcessor(
             .distinctBy { it.binaryName }
         val nestedCodecSlot = nestedTypes.withIndex().associate { (i, nested) -> nested.binaryName to "_c$i" }
         val hasNested = nestedTypes.isNotEmpty()
-        // A named package can name a class of the unnamed package only through an import. The import has an alias,
-        // which no other name in the file can hide, and an explicit import wins over the package's own declarations.
-        val rootImports = if (record.packageName.isEmpty()) {
-            emptyMap()
-        } else {
-            nestedTypes.filter { it.packageName.isEmpty() }
-                .withIndex()
-                .associate { (i, nested) -> nested.binaryName to "_flinktType$i" }
-        }
-        fun reference(nested: FieldKind.NestedRecord): String = rootImports[nested.binaryName] ?: nested.kotlinReference
+        val nestedAlias = nestedTypes.withIndex().associate { (i, nested) -> nested.binaryName to "$TYPE_ALIAS$i" }
         val isDeeplyImmutable = !hasNested && record.constructorFields.none { it.isVar }
 
         val source = buildString {
@@ -812,40 +814,38 @@ internal class FlinktSymbolProcessor(
             if (record.packageName.isNotEmpty()) {
                 append("package ").append(qualified(record.packageName)).append("\n\n")
             }
-            if (hasNested) {
-                append("import io.flinkt.codec.codec as _flinktCodec\n")
-                for (nested in nestedTypes) {
-                    val alias = rootImports[nested.binaryName] ?: continue
-                    append("import ").append(nested.kotlinReference).append(" as ").append(alias).append("\n")
-                }
-                append("\n")
-            }
+            for (entry in Import.CODEC) if (hasNested || entry != Import.NESTED_CODEC) appendImport(entry)
+            appendImport(record.kotlinReference, TYPE_ALIAS)
+            for (nested in nestedTypes) appendImport(nested.kotlinReference, nestedAlias.getValue(nested.binaryName))
+            append("\n")
 
-            val ref = record.kotlinReference
+            val ref = TYPE_ALIAS
+            val codecOfRef = "${Import.GENERATED_CODEC.alias}<$ref>"
+            val factoryOfRef = "${Import.CODEC_FACTORY.alias}<$ref>"
+            val create = "override fun create(context: ${Import.CODEC_CONTEXT.alias}): $codecOfRef"
             if (!hasNested) {
                 append("internal object ").append(record.codecSimpleName)
-                    .append(" : io.flinkt.codec.GeneratedCodec<").append(ref).append(">, ")
-                    .append("io.flinkt.codec.CodecFactory<").append(ref).append("> {\n")
+                    .append(" : ").append(codecOfRef).append(", ").append(factoryOfRef).append(" {\n")
                 appendSchema(record, indent = "    ")
                 append("\n")
-                append("    override fun create(context: io.flinkt.codec.CodecContext): io.flinkt.codec.GeneratedCodec<")
-                    .append(ref).append("> = this\n")
+                append("    ").append(create).append(" = this\n")
             } else {
                 append("internal class ").append(record.codecSimpleName).append("(\n")
                 for ((index, nested) in nestedTypes.withIndex()) {
-                    append("    private val _c").append(index)
-                        .append(": io.flinkt.codec.GeneratedCodec<").append(reference(nested)).append(">,\n")
+                    append("    private val _c").append(index).append(": ").append(Import.GENERATED_CODEC.alias)
+                        .append("<").append(nestedAlias.getValue(nested.binaryName)).append(">,\n")
                 }
-                append(") : io.flinkt.codec.GeneratedCodec<").append(ref).append("> {\n")
+                append(") : ").append(codecOfRef).append(" {\n")
             }
 
             // serialize
             append("\n")
-            append("    override fun serialize(value: ").append(ref).append(", output: java.io.DataOutput) {\n")
+            append("    override fun serialize(value: ").append(ref).append(", output: ")
+                .append(Import.DATA_OUTPUT.alias).append(") {\n")
             for (field in record.persistedFields) {
                 val access = "value.${identifier(field.name)}"
                 when (val kind = field.kind) {
-                    is FieldKind.Scalar -> append("        io.flinkt.codec.RecordFormat.")
+                    is FieldKind.Scalar -> append("        ").append(Import.RECORD_FORMAT.alias).append(".")
                         .append(kind.scalar.writeMethod).append("(output, ").append(access).append(")\n")
                     is FieldKind.NestedRecord -> append("        ")
                         .append(nestedCodecSlot.getValue(kind.binaryName))
@@ -856,14 +856,15 @@ internal class FlinktSymbolProcessor(
 
             // deserialize
             append("\n")
-            append("    override fun deserialize(input: java.io.DataInput): ").append(ref).append(" {\n")
+            append("    override fun deserialize(input: ").append(Import.DATA_INPUT.alias).append("): ")
+                .append(ref).append(" {\n")
             val localForField = HashMap<String, String>(record.persistedFields.size)
             for ((index, field) in record.persistedFields.withIndex()) {
                 val local = "_f$index"
                 localForField[field.name] = local
                 when (val kind = field.kind) {
-                    is FieldKind.Scalar -> append("        val ").append(local)
-                        .append(" = io.flinkt.codec.RecordFormat.").append(kind.scalar.readMethod).append("(input)\n")
+                    is FieldKind.Scalar -> append("        val ").append(local).append(" = ")
+                        .append(Import.RECORD_FORMAT.alias).append(".").append(kind.scalar.readMethod).append("(input)\n")
                     is FieldKind.NestedRecord -> append("        val ").append(local)
                         .append(" = ").append(nestedCodecSlot.getValue(kind.binaryName)).append(".deserialize(input)\n")
                 }
@@ -896,14 +897,14 @@ internal class FlinktSymbolProcessor(
 
             if (hasNested) {
                 append("\n")
-                append("    internal companion object : io.flinkt.codec.CodecFactory<").append(ref).append("> {\n")
+                append("    internal companion object : ").append(factoryOfRef).append(" {\n")
                 appendSchema(record, indent = "        ")
                 append("\n")
-                append("        override fun create(context: io.flinkt.codec.CodecContext): io.flinkt.codec.GeneratedCodec<")
-                    .append(ref).append("> =\n")
+                append("        ").append(create).append(" =\n")
                 append("            ").append(record.codecSimpleName).append("(\n")
                 for (nested in nestedTypes) {
-                    append("                context._flinktCodec<").append(reference(nested)).append(">(),\n")
+                    append("                context.").append(Import.NESTED_CODEC.alias).append("<")
+                        .append(nestedAlias.getValue(nested.binaryName)).append(">(),\n")
                 }
                 append("            )\n")
                 append("    }\n")
@@ -922,25 +923,35 @@ internal class FlinktSymbolProcessor(
     }
 
     private fun StringBuilder.appendSchema(record: ValidatedRecord, indent: String) {
-        append(indent).append("internal val schema: io.flinkt.schema.RecordSchema = io.flinkt.schema.RecordSchema(\n")
+        val classType = "${Import.SCHEMA_TYPE.alias}.ClassType"
+        append(indent).append("internal val schema: ").append(Import.RECORD_SCHEMA.alias).append(" = ")
+            .append(Import.RECORD_SCHEMA.alias).append("(\n")
         append(indent).append("    typeName = ").append(stringLiteral(record.binaryName)).append(",\n")
-        append(indent).append("    fields = listOf(\n")
+        append(indent).append("    fields = ").append(Import.LIST_OF.alias).append("(\n")
         for (field in record.constructorFields) {
             val schemaTypeName = when (val kind = field.kind) {
                 is FieldKind.Scalar -> kind.scalar.kotlinName
                 is FieldKind.NestedRecord -> kind.binaryName
             }
-            append(indent).append("        io.flinkt.schema.FieldSchema(")
+            append(indent).append("        ").append(Import.FIELD_SCHEMA.alias).append("(")
                 .append(stringLiteral(field.name))
-                .append(", io.flinkt.schema.SchemaType.ClassType(")
+                .append(", ").append(classType).append("(")
                 .append(stringLiteral(schemaTypeName))
                 .append(")),\n")
         }
         append(indent).append("    ),\n")
-        append(indent).append("    persistedOrder = listOf(")
+        append(indent).append("    persistedOrder = ").append(Import.LIST_OF.alias).append("(")
             .append(record.persistedFields.joinToString(", ") { stringLiteral(it.name) })
             .append("),\n")
         append(indent).append(")\n")
+    }
+
+    private fun StringBuilder.appendImport(entry: Import) {
+        appendImport(entry.qualifiedName, entry.alias)
+    }
+
+    private fun StringBuilder.appendImport(name: String, alias: String) {
+        append("import ").append(name).append(" as ").append(alias).append("\n")
     }
 
     private fun emitModuleAndService(records: List<Registration>) {
@@ -962,18 +973,27 @@ internal class FlinktSymbolProcessor(
             if (modulePackage.isNotEmpty()) {
                 append("package ").append(modulePackage).append("\n\n")
             }
-            append("public class ").append(moduleSimpleName).append(" : io.flinkt.registry.GeneratedTypeModule {\n")
-            append("    override fun register(registry: io.flinkt.registry.MutableTypeRegistry) {\n")
-            for (record in records) {
+            // Every name is an import's alias, as in a codec's source (emitRecordCodec): `registry.events.Event::class`
+            // would look `events` up on the parameter.
+            for (entry in Import.MODULE) appendImport(entry)
+            for ((index, record) in records.withIndex()) {
                 val codecRef = if (record.packageName.isEmpty()) {
                     record.codecSimpleName
                 } else {
                     "${qualified(record.packageName)}.${record.codecSimpleName}"
                 }
+                appendImport(record.kotlinReference, "$TYPE_ALIAS$index")
+                appendImport(codecRef, "$TYPE_CODEC_ALIAS$index")
+            }
+            append("\n")
+            append("public class ").append(moduleSimpleName).append(" : ")
+                .append(Import.GENERATED_TYPE_MODULE.alias).append(" {\n")
+            append("    override fun register(registry: ").append(Import.MUTABLE_TYPE_REGISTRY.alias).append(") {\n")
+            for (index in records.indices) {
                 append("        registry.register(\n")
-                append("            ").append(record.kotlinReference).append("::class,\n")
-                append("            ").append(codecRef).append(".schema,\n")
-                append("            ").append(codecRef).append(",\n")
+                append("            ").append(TYPE_ALIAS).append(index).append("::class,\n")
+                append("            ").append(TYPE_CODEC_ALIAS).append(index).append(".schema,\n")
+                append("            ").append(TYPE_CODEC_ALIAS).append(index).append(",\n")
                 append("        )\n")
             }
             append("    }\n")
@@ -1070,6 +1090,37 @@ internal class FlinktSymbolProcessor(
         ) : FieldKind()
     }
 
+    /** What generated code uses of Flinkt, the JDK and the standard library, and the alias it imports each under. */
+    private enum class Import(val qualifiedName: String, val alias: String) {
+        CODEC_CONTEXT("io.flinkt.codec.CodecContext", "_flinktCodecContext"),
+        CODEC_FACTORY("io.flinkt.codec.CodecFactory", "_flinktCodecFactory"),
+        GENERATED_CODEC("io.flinkt.codec.GeneratedCodec", "_flinktGeneratedCodec"),
+        RECORD_FORMAT("io.flinkt.codec.RecordFormat", "_flinktRecordFormat"),
+
+        /** `CodecContext.codec<T>()`, which only a codec with nested records calls. */
+        NESTED_CODEC("io.flinkt.codec.codec", "_flinktCodec"),
+        FIELD_SCHEMA("io.flinkt.schema.FieldSchema", "_flinktFieldSchema"),
+        RECORD_SCHEMA("io.flinkt.schema.RecordSchema", "_flinktRecordSchema"),
+        SCHEMA_TYPE("io.flinkt.schema.SchemaType", "_flinktSchemaType"),
+        DATA_INPUT("java.io.DataInput", "_flinktDataInput"),
+        DATA_OUTPUT("java.io.DataOutput", "_flinktDataOutput"),
+        LIST_OF("kotlin.collections.listOf", "_flinktListOf"),
+        GENERATED_TYPE_MODULE("io.flinkt.registry.GeneratedTypeModule", "_flinktGeneratedTypeModule"),
+        MUTABLE_TYPE_REGISTRY("io.flinkt.registry.MutableTypeRegistry", "_flinktMutableTypeRegistry"),
+        ;
+
+        companion object {
+            /** A codec's imports. */
+            val CODEC: List<Import> = listOf(
+                CODEC_CONTEXT, CODEC_FACTORY, GENERATED_CODEC, RECORD_FORMAT, NESTED_CODEC, FIELD_SCHEMA, RECORD_SCHEMA,
+                SCHEMA_TYPE, DATA_INPUT, DATA_OUTPUT, LIST_OF,
+            )
+
+            /** The generated module's imports. */
+            val MODULE: List<Import> = listOf(GENERATED_TYPE_MODULE, MUTABLE_TYPE_REGISTRY)
+        }
+    }
+
     private enum class ScalarKind(
         val kotlinName: String,
         val writeMethod: String,
@@ -1092,6 +1143,11 @@ internal class FlinktSymbolProcessor(
         const val FLINK_TYPE: String = "io.flinkt.FlinkType"
         const val PERSISTED_FIELD_ORDER: String = "io.flinkt.PersistedFieldOrder"
         const val GENERATED_MODULE_PACKAGE: String = "io.flinkt.generated"
+        /** The import alias of a record's class in generated code, alone or with an index. */
+        const val TYPE_ALIAS: String = "_flinktType"
+
+        /** The import alias, with an index, of a record's codec in the generated module. */
+        const val TYPE_CODEC_ALIAS: String = "_flinktTypeCodec"
         const val ORDER_RULE: String = "@PersistedFieldOrder orders the primary-constructor properties of a @FlinkType record"
         /** The persisted format's nesting budget, one level per record (docs/persisted-format.md). */
         const val MAX_NESTING_LEVELS: Int = 64

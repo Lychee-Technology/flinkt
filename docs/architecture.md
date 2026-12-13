@@ -219,6 +219,8 @@ KSP generates, for each `@FlinkType` declaration:
 
 Generated code mentions no Flink type, so it doesn't change with the Flink line. Flink's `DataInputView` and `DataOutputView` implement `DataInput` and `DataOutput`, so the adapter passes them through without copying.
 
+Generated code names every class and function it uses through an import with an alias, such as `import com.example.User as _flinktType`, and never through a qualified name. Kotlin reads a qualified name's first segment as a package only if nothing in scope has that name. In `deserialize(input)`, `input.events.Event(…)` looks `events` up on the parameter, and in a package that declares `val io`, `io.flinkt.codec.RecordFormat` looks `flinkt` up on that property. An import is resolved from the root package alone, an explicit import wins over the package's own declarations, and generated code declares nothing with an alias's name. An import is also the only way a named package can name a class of the unnamed package.
+
 The view a codec writes to isn't part of its format: the bytes must be the same on every view. Flink's views don't all write the same bytes for the same call (checked on 1.20.5, 2.2.1 and 2.3.0):
 
 - `writeFloat` and `writeDouble` write one canonical NaN on `DataOutputSerializer` and `DataOutputViewStreamWrapper`, as the `java.io.DataOutput` contract says. On `AbstractPagedOutputView`, which Flink's sort buffers write records to, they keep each NaN's raw bits.

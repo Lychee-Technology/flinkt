@@ -255,8 +255,9 @@ class KspCodecGenerationTest {
         val orderCodecSource = File(result.workDir, "ksp/kotlin/com/example/Order_FlinktCodec.kt").readText()
         assertFalse("city" in orderCodecSource, "Order codec must not inline Address's fields:\n$orderCodecSource")
         assertFalse("zip" in orderCodecSource, "Order codec must not inline Address's fields:\n$orderCodecSource")
-        // Address is used twice in Order, but resolved only once in Factory.create.
-        assertEquals(1, Regex("context\\._flinktCodec<com\\.example\\.Address>\\(\\)").findAll(orderCodecSource).count())
+        // Address is used twice in Order, but imported and resolved in Factory.create only once.
+        assertEquals(1, Regex("import com\\.example\\.Address as _flinktType0\n").findAll(orderCodecSource).count())
+        assertEquals(1, Regex("context\\._flinktCodec<_flinktType\\d+>\\(\\)").findAll(orderCodecSource).count())
 
         val loader = result.classLoader()
         val registry = TypeRegistry.load(loader)
@@ -459,6 +460,52 @@ class KspCodecGenerationTest {
         assertNotSame(pinned, pinnedCopy)
         pinnedClass.getMethod("setA", int).invoke(pinned, 9)
         assertEquals("Pinned(a=1, b=2)", pinnedCopy.toString())
+    }
+
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
+    fun `no parameter of generated code and no declaration of a record's package changes what a generated name means`(
+        compiler: KotlinCompiler,
+    ) {
+        // deserialize(input), copy(value), register(registry), serialize(…, output) and create(context) each have a
+        // parameter that a package's first segment could be taken for. The package `shadow` declares the first segment
+        // of each qualified name that generated code imports, and a listOf of its own.
+        val parameters = listOf("input", "value", "registry", "output", "context")
+        val declarations = mapOf(
+            "shadow" to "val io: Int = 1\n\nobject java\n\nobject kotlin\n\nfun <T> listOf(vararg elements: T): Int = 0\n\n",
+        )
+        val packages = parameters.associateWith { "" } + declarations
+        val result = compile(
+            compiler,
+            *packages.map { (name, declared) ->
+                SourceFile(
+                    "$name/events/Event.kt",
+                    "package $name.events\n\nimport io.flinkt.FlinkType\n\n" + declared +
+                        """
+                        @FlinkType
+                        data class Part(var n: Int)
+
+                        @FlinkType
+                        data class Event(var id: Int, val part: Part)
+                        """.trimIndent() + "\n",
+                )
+            }.toTypedArray(),
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        val int = Int::class.javaPrimitiveType
+        for (name in packages.keys) {
+            val part = loader.loadClass("$name.events.Part")
+            val partValue = part.getConstructor(int).newInstance(2)
+            val event = loader.loadClass("$name.events.Event").getConstructor(int, part).newInstance(1, partValue)
+            val codec = codecFor(registry, loader, "$name.events.Event")
+            assertEquals("00 00 00 01 00 00 00 02", hex(serialize(codec, event)), name)
+            assertEquals(event, roundTrip(codec, event), name)
+            val copied = codec.copy(event)
+            part.getMethod("setN", int).invoke(partValue, 9)
+            assertEquals("00 00 00 01 00 00 00 02", hex(serialize(codec, copied)), name)
+        }
     }
 
     @Test
