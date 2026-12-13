@@ -451,6 +451,135 @@ class KspRoundsTest {
     }
 
     @Test
+    fun `rejects a field order whose class a later round leaves without @FlinkType, as for the same declarations in source`() {
+        // In the first round FT is the star import's defaults.FT, an alias of @FlinkType, so both field orders have a
+        // record to order: Event is accepted, and Waiting waits for Later. The package's own FT, which the second
+        // round generates, wins over the star import's and isn't Flinkt's.
+        val records = """
+            package com.example
+
+            import defaults.*
+            import io.flinkt.PersistedFieldOrder
+
+            @FT
+            data class Event(@property:PersistedFieldOrder(0) val x: Int)
+
+            @FT
+            data class Waiting(@property:PersistedFieldOrder(0) val later: Later)
+        """
+        val more = listOf(SourceFile("defaults/FT.kt", "package defaults\n\ntypealias FT = io.flinkt.FlinkType\n"))
+        val late = """
+            package com.example
+
+            annotation class FT
+
+            @io.flinkt.FlinkType
+            data class Later(val n: Int)
+        """
+        val inSource = KspTestSupport.compile(
+            KotlinCompiler.BUILD,
+            SourceFile("com/example/Types.kt", records.trimIndent() + "\n"),
+            SourceFile("com/example/Late.kt", late.trimIndent() + "\n"),
+            *more.toTypedArray(),
+        )
+        val generated = compileInRounds(handWritten = records, rounds = listOf(mapOf("Late" to late)), more = more)
+
+        for ((build, result) in listOf("in source" to inSource, "generated" to generated)) {
+            result.assertFailure(
+                "@PersistedFieldOrder is on com.example.Event.x, and com.example.Event isn't a @FlinkType",
+                "@PersistedFieldOrder is on com.example.Waiting.later, and com.example.Waiting isn't a @FlinkType",
+            )
+            assertEquals(CompilationResult.KSP_ERROR, result.exitCode, build)
+            assertEquals(2, result.errors.size, "$build:\n" + result.errors.joinToString("\n"))
+            assertFalse(File(result.workDir, "ksp/kotlin/com/example").exists(), build)
+        }
+    }
+
+    @Test
+    fun `annotations that a later round rebinds to Flinkt's give the bytes of the same declarations in source`() {
+        // In the first round FT and PO are the star import's annotations, which aren't Flinkt's, so Event is no record
+        // and KSP has no reason to offer it again. The package's own FT and PO, which the second round generates, win
+        // over them and are aliases of @FlinkType and @PersistedFieldOrder.
+        val records = """
+            package com.example
+
+            import defaults.*
+
+            @FT
+            data class Event(@property:PO(1) val a: Int, @property:PO(0) val b: Int)
+        """
+        val more = listOf(
+            SourceFile(
+                "defaults/Annotations.kt",
+                "package defaults\n\nannotation class FT\n\nannotation class PO(val order: Int)\n",
+            ),
+        )
+        val aliases = "package com.example\n\n" +
+            "typealias FT = io.flinkt.FlinkType\n\ntypealias PO = io.flinkt.PersistedFieldOrder\n"
+        val inSource = KspTestSupport.compile(
+            KotlinCompiler.BUILD,
+            SourceFile("com/example/Types.kt", records.trimIndent() + "\n"),
+            SourceFile("com/example/Aliases.kt", aliases),
+            *more.toTypedArray(),
+        )
+        val generated = compileInRounds(handWritten = records, rounds = listOf(mapOf("Aliases" to aliases)), more = more)
+
+        val int = Int::class.javaPrimitiveType
+        for ((build, result) in listOf("aliases in source" to inSource, "generated aliases" to generated)) {
+            result.assertSuccess()
+            val loader = result.classLoader()
+            val registry = TypeRegistry.load(loader)
+            val event = loader.loadClass("com.example.Event")
+            val declaration = checkNotNull(registry.declaration(event)) { "Event isn't registered, $build" }
+            val schema = assertInstanceOf(RecordSchema::class.java, declaration.schema)
+            assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name }, build)
+            val value = event.getConstructor(int, int).newInstance(1, 2)
+            val codec = codecFor(registry, loader, "com.example.Event")
+            assertEquals("00 00 00 02 00 00 00 01", hex(serialize(codec, value)), build)
+            assertEquals(value, roundTrip(codec, value), build)
+        }
+    }
+
+    @Test
+    fun `validates a declaration that a later round rebinds to Flinkt's annotations, as for the same declarations in source`() {
+        // As above, but neither declaration is one that the annotations it gains allow.
+        val records = """
+            package com.example
+
+            import defaults.*
+
+            @FT
+            class NotData(val id: Long)
+
+            data class Plain(@property:PO(0) val x: Int)
+        """
+        val more = listOf(
+            SourceFile(
+                "defaults/Annotations.kt",
+                "package defaults\n\nannotation class FT\n\nannotation class PO(val order: Int)\n",
+            ),
+        )
+        val aliases = "package com.example\n\n" +
+            "typealias FT = io.flinkt.FlinkType\n\ntypealias PO = io.flinkt.PersistedFieldOrder\n"
+        val inSource = KspTestSupport.compile(
+            KotlinCompiler.BUILD,
+            SourceFile("com/example/Types.kt", records.trimIndent() + "\n"),
+            SourceFile("com/example/Aliases.kt", aliases),
+            *more.toTypedArray(),
+        )
+        val generated = compileInRounds(handWritten = records, rounds = listOf(mapOf("Aliases" to aliases)), more = more)
+
+        for ((build, result) in listOf("aliases in source" to inSource, "generated aliases" to generated)) {
+            result.assertFailure(
+                "com.example.NotData isn't a data class",
+                "@PersistedFieldOrder is on com.example.Plain.x, and com.example.Plain isn't a @FlinkType",
+            )
+            assertEquals(CompilationResult.KSP_ERROR, result.exitCode, build)
+            assertEquals(2, result.errors.size, "$build:\n" + result.errors.joinToString("\n"))
+        }
+    }
+
+    @Test
     fun `a field order that is known waits for its class's annotation, which a later round generates as an alias`() {
         val result = compileInRounds(
             handWritten = """

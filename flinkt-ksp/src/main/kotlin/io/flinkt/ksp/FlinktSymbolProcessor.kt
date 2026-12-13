@@ -7,18 +7,12 @@ import com.google.devtools.ksp.processing.Dependencies
 import com.google.devtools.ksp.processing.KSPLogger
 import com.google.devtools.ksp.processing.Resolver
 import com.google.devtools.ksp.processing.SymbolProcessor
-import com.google.devtools.ksp.symbol.AnnotationUseSiteTarget
 import com.google.devtools.ksp.symbol.ClassKind
 import com.google.devtools.ksp.symbol.KSAnnotated
 import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSClassDeclaration
-import com.google.devtools.ksp.symbol.KSDeclaration
-import com.google.devtools.ksp.symbol.KSDeclarationContainer
 import com.google.devtools.ksp.symbol.KSFile
-import com.google.devtools.ksp.symbol.KSFunctionDeclaration
-import com.google.devtools.ksp.symbol.KSPropertyAccessor
 import com.google.devtools.ksp.symbol.KSPropertyDeclaration
-import com.google.devtools.ksp.symbol.KSPropertySetter
 import com.google.devtools.ksp.symbol.KSValueParameter
 import com.google.devtools.ksp.symbol.Modifier
 import com.google.devtools.ksp.symbol.Visibility
@@ -28,26 +22,26 @@ import com.google.devtools.ksp.symbol.Visibility
  * built-in scalars or other `@FlinkType` data classes in the same compilation).
  *
  * KSP may run [process] in several rounds, when another processor generates sources. The compiler compiles the
- * sources of every round together, so a round's view of a record is provisional: a later round's declaration can
- * take a name that the record's file already resolved to something else, as an explicit import does when it starts
- * to resolve, and so change a `@PersistedFieldOrder` key, a field's type or a superclass. Each round therefore
- * validates every record so far again, the ones an earlier round accepted included ([earlierRecords]), and keeps
- * their codecs' sources. Nothing is written before [finish], which writes the last round's codecs and the module
- * registry that lists them.
+ * sources of every round together, so a round's view of a declaration is provisional: a later round's declaration
+ * can take a name that a file already resolved to something else, as an explicit import does when it starts to
+ * resolve, and so change a `@PersistedFieldOrder` key, a field's type, a superclass, or whether an annotation is one
+ * of Flinkt's at all. KSP's own annotation search lists only a round's new files and the declarations a processor
+ * deferred, so it would miss what a later round changes in an earlier file. Each round therefore searches every file
+ * of the compilation so far itself ([annotatedSymbols]), validates everything it finds as if for the first time, and
+ * keeps the codecs' sources. Nothing is written before [finish], which writes the last round's codecs and the module
+ * registry that lists them. The last round sees every source the compiler compiles, so its result is the one that
+ * the same declarations give when they're all in source.
  *
- * A declaration is deferred to the next round while anything its codec depends on isn't resolvable yet, such as what
+ * A declaration waits for a later round while anything its codec depends on isn't resolvable yet, such as what
  * another processor generates in a later round ([unresolvedIn] lists what): a field's type, a supertype or a
  * superclass's supertype, a `@PersistedFieldOrder` key, or an annotation that may turn out to be
  * `@PersistedFieldOrder` or to make a field's type a `@FlinkType`. One that is still unresolvable after the last
- * round fails. So is every declaration that nests, at any depth, a record whose field isn't resolvable yet, because
- * the type a later round generates may add levels below it or close a cycle through it: a declaration's nesting is
- * checked against a graph without unresolved edges.
- *
- * KSP offers a declaration again only if a processor deferred it, and finds an annotated declaration only once the
- * annotation's type resolves. So each round also defers every class and property with an annotation whose type
- * doesn't resolve yet ([awaitingAnnotations]): if a later round generates that type as a `typealias` of `@FlinkType`
- * or `@PersistedFieldOrder`, the declaration is then processed like any other. A `@PersistedFieldOrder` on a
- * property of such a class waits with it, because its target can't be checked before the class's annotation resolves.
+ * round fails. Every declaration that nests, at any depth, a record whose field isn't resolvable yet waits too,
+ * because the type a later round generates may add levels below it or close a cycle through it: a declaration's
+ * nesting is checked against a graph without unresolved edges. So does a `@PersistedFieldOrder` on a property of a
+ * class with an annotation that doesn't resolve yet, because its target can't be checked before the class's
+ * annotation resolves. Waiting needs no deferral through KSP: the next round finds the declaration again like every
+ * other.
  *
  * Output incremental classification (recorded in `docs/architecture.md`):
  * - Per-type codec file (`<MangledName>_FlinktCodec.kt`): **isolating**, with only that declaration's own containing
@@ -70,11 +64,8 @@ internal class FlinktSymbolProcessor(
      */
     private var records: List<GeneratedRecord> = emptyList()
 
-    /** What the declarations the last round deferred wait for, which [finish] reports if they're still deferred. */
+    /** What the declarations of the last round wait for, which [finish] reports if they still wait then. */
     private var unresolved: List<String> = emptyList()
-
-    /** Paths of the files with a declaration that the last round deferred for an annotation that doesn't resolve yet. */
-    private var filesAwaitingAnnotations: Set<String> = emptySet()
 
     override fun process(resolver: Resolver): List<KSAnnotated> {
         if (!checkedKotlinVersion) {
@@ -82,33 +73,25 @@ internal class FlinktSymbolProcessor(
             checkMinimumKotlinVersion()
         }
 
-        // Both searches look inside functions too, so a local declaration gets its diagnostic instead of no codec.
-        // KSP lists the declarations that are statements of a function's or an accessor's body, and none in a lambda,
-        // a nested block, an initializer or an init block.
+        // Every file so far, not only this round's: see the class comment.
+        val annotated = annotatedSymbols(resolver.getAllFiles())
         var hasErrors = false
-        val deferred = mutableListOf<KSAnnotated>()
         val unresolvedNow = mutableListOf<String>()
-        for (symbol in resolver.getSymbolsWithAnnotation(PERSISTED_FIELD_ORDER, inDepth = true)) {
+        for (symbol in annotated) {
+            if (!symbol.hasAnnotation(PERSISTED_FIELD_ORDER)) continue
             when (val target = checkPersistedFieldOrderTarget(symbol)) {
                 OrderTarget.Valid -> {}
                 OrderTarget.Invalid -> hasErrors = true
-                is OrderTarget.Waits -> {
-                    deferred += symbol
-                    unresolvedNow += target.reason
-                }
+                is OrderTarget.Waits -> unresolvedNow += target.reason
             }
         }
 
-        // In a later round, KSP lists only the declarations of newly generated files and the ones deferred last round.
-        val offered = resolver.getSymbolsWithAnnotation(FLINK_TYPE, inDepth = true).toList()
-        val earlier = earlierRecords(resolver, offered)
-        if (earlier == null) hasErrors = true
-        val annotated = offered + earlier.orEmpty()
+        val flinkTypes = annotated.filter { it.hasAnnotation(FLINK_TYPE) }
         val graph = NestingGraph(resolver)
         val nestsUnresolved = graph.nestingUnresolved(
-            annotated.filterIsInstance<KSClassDeclaration>().filterNot { it.isLocalClass() },
+            flinkTypes.filterIsInstance<KSClassDeclaration>().filterNot { it.isLocalClass() },
         )
-        val ready = annotated.filter { symbol ->
+        val ready = flinkTypes.filter { symbol ->
             val declaration = symbol as? KSClassDeclaration ?: return@filter true
             // Rejected whatever it waits for.
             if (declaration.isLocalClass()) return@filter true
@@ -119,10 +102,7 @@ internal class FlinktSymbolProcessor(
                         "couldn't be resolved, so its nesting can't be checked",
                 )
             }
-            if (missing.isNotEmpty()) {
-                deferred += symbol
-                unresolvedNow += missing
-            }
+            unresolvedNow += missing
             missing.isEmpty()
         }
         unresolved = unresolvedNow
@@ -139,22 +119,20 @@ internal class FlinktSymbolProcessor(
 
         if (hasErrors) return emptyList()
 
-        val awaiting = awaitingAnnotations(resolver)
-
-        // Every record so far was validated again, so this round's records replace the earlier rounds'. They're
-        // sorted by JVM binary name so generated output is reproducible across builds.
+        // This round's records replace the earlier rounds'. They're sorted by JVM binary name so generated output is
+        // reproducible across builds.
         records = validRecords.sortedBy { it.binaryName }.map { record ->
             GeneratedRecord(
                 containingFile = record.containingFile,
                 packageName = record.packageName,
-                qualifiedName = record.qualifiedName,
                 binaryName = record.binaryName,
                 kotlinReference = record.kotlinReference,
                 codecSimpleName = record.codecSimpleName,
                 codecSource = recordCodecSource(record),
             )
         }
-        return deferred + awaiting
+        // Nothing is deferred to KSP, which would only offer a deferred symbol to its own annotation search again.
+        return emptyList()
     }
 
     /**
@@ -177,32 +155,6 @@ internal class FlinktSymbolProcessor(
             ).bufferedWriter().use { it.write(record.codecSource) }
         }
         emitModuleAndService(records)
-    }
-
-    /**
-     * This round's declarations of the records that an earlier round accepted and that KSP doesn't offer again in
-     * [offered], found by name, or null if an error was logged. A class that a later round's declaration leaves
-     * without `@FlinkType`, by taking its annotation's name, is no longer a record and is left out.
-     */
-    private fun earlierRecords(resolver: Resolver, offered: List<KSAnnotated>): List<KSClassDeclaration>? {
-        if (records.isEmpty()) return emptyList()
-        val offeredNames = offered.mapNotNullTo(HashSet()) { (it as? KSClassDeclaration)?.qualifiedName?.asString() }
-        val earlier = ArrayList<KSClassDeclaration>()
-        var found = true
-        for (record in records) {
-            if (record.qualifiedName in offeredNames) continue
-            val declaration = resolver.getClassDeclarationByName(resolver.getKSNameFromString(record.qualifiedName))
-            if (declaration == null) {
-                logger.error(
-                    "${record.qualifiedName} was a @FlinkType record in an earlier round and can't be found in this " +
-                        "one, so it can't be validated against the sources that the round added",
-                )
-                found = false
-            } else if (declaration.hasAnnotation(FLINK_TYPE)) {
-                earlier += declaration
-            }
-        }
-        return earlier.takeIf { found }
     }
 
     /**
@@ -248,46 +200,6 @@ internal class FlinktSymbolProcessor(
         return "${describeType(resolved)} has an annotation that couldn't be resolved, so it can't be told from @FlinkType"
     }
 
-    /**
-     * The classes and properties, local ones included, that have an annotation whose type doesn't resolve yet and
-     * that this round didn't process as what it may turn out to be: a class without `@FlinkType`, and a property
-     * without `@PersistedFieldOrder`. Deferring them makes KSP offer them again in the next round, where
-     * `getSymbolsWithAnnotation` finds the ones whose annotation has become an alias of one of Flinkt's.
-     *
-     * It searches this round's new files and the files that held such a declaration last round, which KSP doesn't
-     * list as new again.
-     */
-    private fun awaitingAnnotations(resolver: Resolver): List<KSDeclaration> {
-        val earlier = if (filesAwaitingAnnotations.isEmpty()) {
-            emptySequence()
-        } else {
-            resolver.getAllFiles().filter { it.filePath in filesAwaitingAnnotations }
-        }
-        val awaiting = ArrayList<KSDeclaration>()
-        for (file in (resolver.getNewFiles() + earlier).distinctBy { it.filePath }) collectAwaitingAnnotations(file, awaiting)
-        filesAwaitingAnnotations = awaiting.mapNotNullTo(HashSet()) { it.containingFile?.filePath }
-        return awaiting
-    }
-
-    private fun collectAwaitingAnnotations(container: KSDeclarationContainer, into: MutableList<KSDeclaration>) {
-        for (declaration in container.declarations) {
-            when (declaration) {
-                is KSClassDeclaration -> {
-                    if (!declaration.hasAnnotation(FLINK_TYPE) && declaration.hasUnresolvedAnnotation()) into += declaration
-                    collectAwaitingAnnotations(declaration, into)
-                }
-                is KSPropertyDeclaration -> {
-                    if (!declaration.hasAnnotation(PERSISTED_FIELD_ORDER) && declaration.hasUnresolvedAnnotation()) {
-                        into += declaration
-                    }
-                    declaration.getter?.let { collectAwaitingAnnotations(it, into) }
-                    declaration.setter?.let { collectAwaitingAnnotations(it, into) }
-                }
-                is KSFunctionDeclaration -> collectAwaitingAnnotations(declaration, into)
-            }
-        }
-    }
-
     private fun checkMinimumKotlinVersion() {
         if (kotlinVersion < MINIMUM_KOTLIN_VERSION) {
             logger.warn(
@@ -298,12 +210,11 @@ internal class FlinktSymbolProcessor(
     }
 
     /**
-     * Checks that [symbol], which KSP lists for `@PersistedFieldOrder`, is a primary-constructor property of a
+     * Checks that [symbol], which has `@PersistedFieldOrder`, is a primary-constructor property of a
      * `@FlinkType` record, and logs an error if it isn't. The check waits for a later round while an annotation on the
      * property's class doesn't resolve, because it may be an alias of `@FlinkType` that the round generates.
      */
     private fun checkPersistedFieldOrderTarget(symbol: KSAnnotated): OrderTarget {
-        if (isListedForAllTarget(symbol)) return OrderTarget.Valid
         val property = symbol as? KSPropertyDeclaration
         val owner = property?.parentDeclaration as? KSClassDeclaration
         val ownerName = owner?.let { it.qualifiedName?.asString() ?: it.simpleName.asString() }
@@ -325,22 +236,6 @@ internal class FlinktSymbolProcessor(
         }
         logger.error("@PersistedFieldOrder is on $problem. $ORDER_RULE", symbol)
         return OrderTarget.Invalid
-    }
-
-    /**
-     * Whether KSP lists [symbol] for `@PersistedFieldOrder` only because its property has the annotation with the
-     * `@all:` use-site target. Kotlin puts such an annotation where its targets allow, which is on the property alone,
-     * but KSP 2.3.13 also lists the property's accessors and its setter's parameter, none of which has the annotation
-     * among its own. The property is listed too, and is the one that's checked.
-     */
-    private fun isListedForAllTarget(symbol: KSAnnotated): Boolean {
-        val property = when (symbol) {
-            is KSPropertyAccessor -> symbol.receiver
-            is KSValueParameter -> (symbol.parent as? KSPropertySetter)?.receiver
-            else -> null
-        } ?: return false
-        return !symbol.hasAnnotation(PERSISTED_FIELD_ORDER) &&
-            orderAnnotation(property)?.useSiteTarget == AnnotationUseSiteTarget.ALL
     }
 
     private fun validateRecord(symbol: KSAnnotated, resolver: Resolver, graph: NestingGraph): ValidatedRecord? {
@@ -523,7 +418,6 @@ internal class FlinktSymbolProcessor(
             declaration = declaration,
             containingFile = containingFile,
             packageName = declaration.packageName.asString(),
-            qualifiedName = qualifiedName,
             binaryName = declaration.binaryName(),
             kotlinReference = declaration.kotlinReference(),
             codecSimpleName = declaration.codecSimpleName(),
@@ -1040,7 +934,7 @@ internal class FlinktSymbolProcessor(
         val moduleBinaryName = if (modulePackage.isEmpty()) moduleSimpleName else "$modulePackage.$moduleSimpleName"
 
         // Aggregating with every @FlinkType declaration's file as a root source: KSP needs all of them in the dirty
-        // set whenever any source changes so getSymbolsWithAnnotation returns the full set of module registrations.
+        // set whenever any source changes so a round sees the full set of module registrations.
         val origins = records.map { it.containingFile }.distinct().toTypedArray()
         val dependencies = Dependencies(aggregating = true, *origins)
 
@@ -1143,7 +1037,6 @@ internal class FlinktSymbolProcessor(
         val declaration: KSClassDeclaration,
         val containingFile: KSFile,
         val packageName: String,
-        val qualifiedName: String,
         val binaryName: String,
         val kotlinReference: String,
         val codecSimpleName: String,
@@ -1155,15 +1048,13 @@ internal class FlinktSymbolProcessor(
     private class GeneratedRecord(
         val containingFile: KSFile,
         val packageName: String,
-        /** The name that [earlierRecords] finds the record's declaration by in a later round. */
-        val qualifiedName: String,
         val binaryName: String,
         val kotlinReference: String,
         val codecSimpleName: String,
         val codecSource: String,
     )
 
-    /** What [checkPersistedFieldOrderTarget] found of a symbol that KSP lists for `@PersistedFieldOrder`. */
+    /** What [checkPersistedFieldOrderTarget] found of a symbol that has `@PersistedFieldOrder`. */
     private sealed class OrderTarget {
         object Valid : OrderTarget()
 

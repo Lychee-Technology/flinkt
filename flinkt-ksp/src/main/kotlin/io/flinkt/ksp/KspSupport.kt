@@ -6,12 +6,59 @@ import com.google.devtools.ksp.symbol.KSAnnotated
 import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSClassDeclaration
 import com.google.devtools.ksp.symbol.KSDeclaration
+import com.google.devtools.ksp.symbol.KSFile
+import com.google.devtools.ksp.symbol.KSFunctionDeclaration
+import com.google.devtools.ksp.symbol.KSPropertyDeclaration
+import com.google.devtools.ksp.symbol.KSPropertyGetter
+import com.google.devtools.ksp.symbol.KSPropertySetter
 import com.google.devtools.ksp.symbol.KSType
 import com.google.devtools.ksp.symbol.KSTypeAlias
 import com.google.devtools.ksp.symbol.KSTypeArgument
 import com.google.devtools.ksp.symbol.KSTypeParameter
 import com.google.devtools.ksp.symbol.Variance
 import java.security.MessageDigest
+
+/**
+ * Every symbol of [files] that has an annotation, in source order. These are the symbols that
+ * `Resolver.getSymbolsWithAnnotation(inDepth = true)` searches, but in every file given: KSP's search covers only a
+ * round's new files and the symbols a processor deferred, so it never looks again at a declaration of an earlier
+ * round whose annotation a later round's declaration gives another meaning.
+ *
+ * As in KSP's search, the declarations inside a function or a property accessor are the statements of its body, and
+ * none in a lambda, a nested block, an initializer or an `init` block, because KSP 2.3.13 lists no others. A symbol is
+ * listed for its own annotations only: for a property's `@all:` annotation KSP's search also lists the property's
+ * accessors and its setter's parameter, which this doesn't.
+ */
+internal fun annotatedSymbols(files: Sequence<KSFile>): List<KSAnnotated> {
+    val symbols = ArrayList<KSAnnotated>()
+    fun visit(symbol: KSAnnotated) {
+        if (symbol.annotations.any()) symbols += symbol
+        when (symbol) {
+            is KSFile -> symbol.declarations.forEach(::visit)
+            is KSClassDeclaration -> {
+                symbol.typeParameters.forEach(::visit)
+                symbol.declarations.forEach(::visit)
+            }
+            is KSFunctionDeclaration -> {
+                symbol.typeParameters.forEach(::visit)
+                symbol.parameters.forEach(::visit)
+                symbol.declarations.forEach(::visit)
+            }
+            is KSPropertyDeclaration -> {
+                symbol.typeParameters.forEach(::visit)
+                symbol.getter?.let(::visit)
+                symbol.setter?.let(::visit)
+            }
+            is KSPropertyGetter -> symbol.declarations.forEach(::visit)
+            is KSPropertySetter -> {
+                visit(symbol.parameter)
+                symbol.declarations.forEach(::visit)
+            }
+        }
+    }
+    files.forEach(::visit)
+    return symbols
+}
 
 /**
  * The annotation class's qualified name, through any `typealias`es, so `@FT` with `typealias FT = FlinkType` is
