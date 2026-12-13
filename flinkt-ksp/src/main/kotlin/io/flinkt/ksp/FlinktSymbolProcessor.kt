@@ -24,15 +24,21 @@ import com.google.devtools.ksp.symbol.Visibility
  * KSP processor for `@FlinkType` declarations (first slice: non-generic data classes whose fields are non-null
  * built-in scalars or other `@FlinkType` data classes in the same compilation).
  *
- * KSP may run [process] in several rounds, when another processor generates sources. Each round validates the
- * `@FlinkType` declarations that are new to it and emits their codecs. A declaration is deferred to the next round
- * while anything its codec depends on isn't resolvable yet, such as what another processor generates in a later
- * round ([unresolvedIn] lists what): a field's type, a supertype or a superclass's supertype, a `@PersistedFieldOrder`
- * key, or an annotation that may turn out to be `@PersistedFieldOrder` or to make a field's type a `@FlinkType`. One
- * that is still unresolvable after the last round fails. So is every declaration that nests, at any depth, a record
- * whose field isn't resolvable yet, because the type a later round generates may add levels below it or close a
- * cycle through it: a declaration's nesting is checked once, against a graph without unresolved edges. The module
- * registry lists every round's declarations, so it's emitted once, in [finish], after the last round.
+ * KSP may run [process] in several rounds, when another processor generates sources. The compiler compiles the
+ * sources of every round together, so a round's view of a record is provisional: a later round's declaration can
+ * take a name that the record's file already resolved to something else, as an explicit import does when it starts
+ * to resolve, and so change a `@PersistedFieldOrder` key, a field's type or a superclass. Each round therefore
+ * validates every record so far again, the ones an earlier round accepted included ([earlierRecords]), and keeps
+ * their codecs' sources. Nothing is written before [finish], which writes the last round's codecs and the module
+ * registry that lists them.
+ *
+ * A declaration is deferred to the next round while anything its codec depends on isn't resolvable yet, such as what
+ * another processor generates in a later round ([unresolvedIn] lists what): a field's type, a supertype or a
+ * superclass's supertype, a `@PersistedFieldOrder` key, or an annotation that may turn out to be
+ * `@PersistedFieldOrder` or to make a field's type a `@FlinkType`. One that is still unresolvable after the last
+ * round fails. So is every declaration that nests, at any depth, a record whose field isn't resolvable yet, because
+ * the type a later round generates may add levels below it or close a cycle through it: a declaration's nesting is
+ * checked against a graph without unresolved edges.
  *
  * KSP offers a declaration again only if a processor deferred it, and finds an annotated declaration only once the
  * annotation's type resolves. So each round also defers every class and property with an annotation whose type
@@ -54,10 +60,11 @@ internal class FlinktSymbolProcessor(
     private var checkedKotlinVersion = false
 
     /**
-     * Every round's valid records so far, which [finish] registers: their names, and the containing files that its
-     * `Dependencies` name. No other symbol outlives its round.
+     * The records that the last round found valid, sorted by binary name, with the codecs that [finish] writes for
+     * them: their names, their codecs' sources, and the containing files that its `Dependencies` name. No other
+     * symbol outlives its round.
      */
-    private val registrations = ArrayList<Registration>()
+    private var records: List<GeneratedRecord> = emptyList()
 
     /** What the records the last round deferred wait for, which [finish] reports if they're still deferred. */
     private var unresolved: List<String> = emptyList()
@@ -79,8 +86,11 @@ internal class FlinktSymbolProcessor(
             if (!validatePersistedFieldOrderTarget(symbol)) hasErrors = true
         }
 
-        // In a later round, only the declarations of newly generated files and the ones deferred last round.
-        val annotated = resolver.getSymbolsWithAnnotation(FLINK_TYPE, inDepth = true).toList()
+        // In a later round, KSP lists only the declarations of newly generated files and the ones deferred last round.
+        val offered = resolver.getSymbolsWithAnnotation(FLINK_TYPE, inDepth = true).toList()
+        val earlier = earlierRecords(resolver, offered)
+        if (earlier == null) hasErrors = true
+        val annotated = offered + earlier.orEmpty()
         val graph = NestingGraph(resolver)
         val nestsUnresolved = graph.nestingUnresolved(
             annotated.filterIsInstance<KSClassDeclaration>().filterNot { it.isLocalClass() },
@@ -120,28 +130,68 @@ internal class FlinktSymbolProcessor(
 
         val awaiting = awaitingAnnotations(resolver)
 
-        // Sort deterministically by JVM binary name so generated output is reproducible across builds.
-        for (record in validRecords.sortedBy { it.binaryName }) {
-            emitRecordCodec(record)
-            registrations += Registration(
+        // Every record so far was validated again, so this round's records replace the earlier rounds'. They're
+        // sorted by JVM binary name so generated output is reproducible across builds.
+        records = validRecords.sortedBy { it.binaryName }.map { record ->
+            GeneratedRecord(
                 containingFile = record.containingFile,
                 packageName = record.packageName,
+                qualifiedName = record.qualifiedName,
                 binaryName = record.binaryName,
                 kotlinReference = record.kotlinReference,
                 codecSimpleName = record.codecSimpleName,
+                codecSource = recordCodecSource(record),
             )
         }
         return deferred + awaiting
     }
 
-    /** Called once, after the last round, only if no round reported an error. */
+    /**
+     * Called once, after the last round, only if no round reported an error. It writes what the last round decided,
+     * the only round that saw every source the compiler compiles.
+     */
     override fun finish() {
         if (unresolved.isNotEmpty()) {
             for (message in unresolved) logger.error(message)
             return
         }
-        if (registrations.isEmpty()) return
-        emitModuleAndService(registrations.sortedBy { it.binaryName })
+        if (records.isEmpty()) return
+        for (record in records) {
+            // Isolating output: only this record's containing file is a root source; referenced types are tracked by
+            // KSP's resolution tracing.
+            codeGenerator.createNewFile(
+                Dependencies(aggregating = false, record.containingFile),
+                record.packageName,
+                record.codecSimpleName,
+            ).bufferedWriter().use { it.write(record.codecSource) }
+        }
+        emitModuleAndService(records)
+    }
+
+    /**
+     * This round's declarations of the records that an earlier round accepted and that KSP doesn't offer again in
+     * [offered], found by name, or null if an error was logged. A class that a later round's declaration leaves
+     * without `@FlinkType`, by taking its annotation's name, is no longer a record and is left out.
+     */
+    private fun earlierRecords(resolver: Resolver, offered: List<KSAnnotated>): List<KSClassDeclaration>? {
+        if (records.isEmpty()) return emptyList()
+        val offeredNames = offered.mapNotNullTo(HashSet()) { (it as? KSClassDeclaration)?.qualifiedName?.asString() }
+        val earlier = ArrayList<KSClassDeclaration>()
+        var found = true
+        for (record in records) {
+            if (record.qualifiedName in offeredNames) continue
+            val declaration = resolver.getClassDeclarationByName(resolver.getKSNameFromString(record.qualifiedName))
+            if (declaration == null) {
+                logger.error(
+                    "${record.qualifiedName} was a @FlinkType record in an earlier round and can't be found in this " +
+                        "one, so it can't be validated against the sources that the round added",
+                )
+                found = false
+            } else if (declaration.hasAnnotation(FLINK_TYPE)) {
+                earlier += declaration
+            }
+        }
+        return earlier.takeIf { found }
     }
 
     /**
@@ -440,6 +490,7 @@ internal class FlinktSymbolProcessor(
             declaration = declaration,
             containingFile = containingFile,
             packageName = declaration.packageName.asString(),
+            qualifiedName = qualifiedName,
             binaryName = declaration.binaryName(),
             kotlinReference = declaration.kotlinReference(),
             codecSimpleName = declaration.codecSimpleName(),
@@ -789,7 +840,7 @@ internal class FlinktSymbolProcessor(
     private fun KSClassDeclaration.displayName(): String = qualifiedName?.asString() ?: binaryName()
 
     /**
-     * Writes [record]'s codec.
+     * The source of [record]'s codec.
      *
      * It names every class and function it uses through an import with an alias: the record and its nested records
      * ([TYPE_ALIAS]), and what it uses of Flinkt, the JDK and the standard library ([Import]). Where a qualified name
@@ -799,7 +850,7 @@ internal class FlinktSymbolProcessor(
      * alone, an explicit import wins over the package's own declarations, and generated code declares nothing with an
      * alias's name. An import is also the only way a named package can name a class of the unnamed package.
      */
-    private fun emitRecordCodec(record: ValidatedRecord) {
+    private fun recordCodecSource(record: ValidatedRecord): String {
         val nestedTypes = record.persistedFields
             .map { it.kind }
             .filterIsInstance<FieldKind.NestedRecord>()
@@ -809,7 +860,7 @@ internal class FlinktSymbolProcessor(
         val nestedAlias = nestedTypes.withIndex().associate { (i, nested) -> nested.binaryName to "$TYPE_ALIAS$i" }
         val isDeeplyImmutable = !hasNested && record.constructorFields.none { it.isVar }
 
-        val source = buildString {
+        return buildString {
             append("// Generated by flinkt-ksp for ").append(record.binaryName).append(". Don't edit it.\n")
             if (record.packageName.isNotEmpty()) {
                 append("package ").append(qualified(record.packageName)).append("\n\n")
@@ -912,14 +963,6 @@ internal class FlinktSymbolProcessor(
 
             append("}\n")
         }
-
-        // Isolating output: only this record's containing file is a root source; referenced types are tracked by
-        // KSP's resolution tracing.
-        codeGenerator.createNewFile(
-            Dependencies(aggregating = false, record.containingFile),
-            record.packageName,
-            record.codecSimpleName,
-        ).bufferedWriter().use { it.write(source) }
     }
 
     private fun StringBuilder.appendSchema(record: ValidatedRecord, indent: String) {
@@ -954,7 +997,7 @@ internal class FlinktSymbolProcessor(
         append("import ").append(name).append(" as ").append(alias).append("\n")
     }
 
-    private fun emitModuleAndService(records: List<Registration>) {
+    private fun emitModuleAndService(records: List<GeneratedRecord>) {
         // Code in a named package can't reference classes in the unnamed (root) package, so emit the module in the
         // unnamed package if any @FlinkType declaration is in it; otherwise use io.flinkt.generated.
         val hasRootPackageRecord = records.any { it.packageName.isEmpty() }
@@ -973,7 +1016,7 @@ internal class FlinktSymbolProcessor(
             if (modulePackage.isNotEmpty()) {
                 append("package ").append(modulePackage).append("\n\n")
             }
-            // Every name is an import's alias, as in a codec's source (emitRecordCodec): `registry.events.Event::class`
+            // Every name is an import's alias, as in a codec's source (recordCodecSource): `registry.events.Event::class`
             // would look `events` up on the parameter.
             for (entry in Import.MODULE) appendImport(entry)
             for ((index, record) in records.withIndex()) {
@@ -1067,6 +1110,7 @@ internal class FlinktSymbolProcessor(
         val declaration: KSClassDeclaration,
         val containingFile: KSFile,
         val packageName: String,
+        val qualifiedName: String,
         val binaryName: String,
         val kotlinReference: String,
         val codecSimpleName: String,
@@ -1074,13 +1118,16 @@ internal class FlinktSymbolProcessor(
         val persistedFields: List<ValidatedField>,
     )
 
-    /** What the module registry needs of a record that an earlier round validated. */
-    private class Registration(
+    /** What outlives its round of a record that the round found valid: what [finish] writes and registers. */
+    private class GeneratedRecord(
         val containingFile: KSFile,
         val packageName: String,
+        /** The name that [earlierRecords] finds the record's declaration by in a later round. */
+        val qualifiedName: String,
         val binaryName: String,
         val kotlinReference: String,
         val codecSimpleName: String,
+        val codecSource: String,
     )
 
     private class ValidatedField(
@@ -1153,6 +1200,7 @@ internal class FlinktSymbolProcessor(
         const val FLINK_TYPE: String = "io.flinkt.FlinkType"
         const val PERSISTED_FIELD_ORDER: String = "io.flinkt.PersistedFieldOrder"
         const val GENERATED_MODULE_PACKAGE: String = "io.flinkt.generated"
+
         /** The import alias of a record's class in generated code, alone or with an index. */
         const val TYPE_ALIAS: String = "_flinktType"
 

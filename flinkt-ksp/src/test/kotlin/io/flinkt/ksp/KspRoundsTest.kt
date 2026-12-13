@@ -354,6 +354,103 @@ class KspRoundsTest {
     }
 
     @Test
+    fun `order keys that a later round rebinds give the bytes of the same declarations in source`() {
+        // In the first round the imports of generated.A and generated.B don't resolve, and the keys resolve to the
+        // package's own A = 0 and B = 1. The explicit imports win once the second round has their targets, as they do
+        // for the compiler. The other records were accepted in the first round too, and are found again by name.
+        val records = """
+            package com.example
+
+            import generated.A
+            import generated.B
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class Event(
+                @property:PersistedFieldOrder(A) val a: Int,
+                @property:PersistedFieldOrder(B) val b: Int,
+            )
+
+            @FlinkType
+            data class Holder(val event: Event, val count: Int)
+
+            class Outer {
+                @FlinkType
+                data class `2D`(val x: Int)
+            }
+        """
+        val more = listOf(
+            SourceFile("com/example/Fallback.kt", "package com.example\n\nconst val A: Int = 0\nconst val B: Int = 1\n"),
+            SourceFile("Root.kt", "import io.flinkt.FlinkType\n\n@FlinkType\ndata class Root(val n: Int)\n"),
+        )
+        val orders = "package generated\n\nconst val A: Int = 1\nconst val B: Int = 0\n"
+        val inSource = KspTestSupport.compile(
+            KotlinCompiler.BUILD,
+            SourceFile("com/example/Types.kt", records.trimIndent() + "\n"),
+            SourceFile("generated/Orders.kt", orders),
+            *more.toTypedArray(),
+        )
+        val generated = compileInRounds(handWritten = records, rounds = listOf(mapOf("Orders" to orders)), more = more)
+
+        val int = Int::class.javaPrimitiveType
+        for ((build, result) in listOf("constants in source" to inSource, "generated constants" to generated)) {
+            result.assertSuccess()
+            val loader = result.classLoader()
+            val registry = TypeRegistry.load(loader)
+            val event = loader.loadClass("com.example.Event")
+            val schema = assertInstanceOf(RecordSchema::class.java, registry.declaration(event)!!.schema)
+            assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name }, build)
+            val eventValue = event.getConstructor(int, int).newInstance(1, 2)
+            val eventCodec = codecFor(registry, loader, "com.example.Event")
+            assertEquals("00 00 00 02 00 00 00 01", hex(serialize(eventCodec, eventValue)), build)
+            assertEquals(eventValue, roundTrip(eventCodec, eventValue), build)
+
+            val holderValue = loader.loadClass("com.example.Holder").getConstructor(event, int).newInstance(eventValue, 3)
+            val holderCodec = codecFor(registry, loader, "com.example.Holder")
+            assertEquals("00 00 00 02 00 00 00 01 00 00 00 03", hex(serialize(holderCodec, holderValue)), build)
+            for ((name, expected) in listOf("com.example.Outer\$2D" to "00 00 00 07", "Root" to "00 00 00 07")) {
+                val value = loader.loadClass(name).getConstructor(int).newInstance(7)
+                assertEquals(expected, hex(serialize(codecFor(registry, loader, name), value)), "$name, $build")
+            }
+        }
+    }
+
+    @Test
+    fun `rejects state inherited from a superclass that a later round rebinds, as for the same declarations in source`() {
+        // In the first round Base is the stateless defaults.Base of the star import, and Event is valid. The package's
+        // own Base, which the second round generates, wins over it and has a field.
+        val records = """
+            package com.example
+
+            import defaults.*
+            import io.flinkt.FlinkType
+
+            @FlinkType
+            data class Event(val id: Int) : Base()
+        """
+        val more = listOf(SourceFile("defaults/Base.kt", "package defaults\n\nopen class Base\n"))
+        val base = "package com.example\n\nopen class Base {\n    var score: Int = 0\n}\n"
+        val inSource = KspTestSupport.compile(
+            KotlinCompiler.BUILD,
+            SourceFile("com/example/Types.kt", records.trimIndent() + "\n"),
+            SourceFile("com/example/Base.kt", base),
+            *more.toTypedArray(),
+        )
+        val generated = compileInRounds(handWritten = records, rounds = listOf(mapOf("Base" to base)), more = more)
+
+        for (result in listOf(inSource, generated)) {
+            result.assertFailure(
+                "com.example.Event inherits stored state com.example.Base.score from com.example.Base, which " +
+                    "wouldn't survive a restore",
+            )
+            assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
+            assertEquals(1, result.errors.size, result.errors.joinToString("\n"))
+            assertFalse(File(result.workDir, "ksp/kotlin/com/example").exists())
+        }
+    }
+
+    @Test
     fun `an annotation through a typealias that a later round generates counts as the annotation it names`() {
         // The first two rounds can't tell that @FT is @FlinkType or that @PO is @PersistedFieldOrder: the aliases
         // come in the third, so every declaration that waits for them is deferred twice. @Marker turns out to be
@@ -502,10 +599,14 @@ class KspRoundsTest {
     }
 
     /**
-     * Compiles [handWritten] with Flinkt's processor and [RoundGeneratingProcessorProvider], which generates the
-     * sources of `rounds[n]`, by file name, in its round `n + 1`.
+     * Compiles [handWritten] and [more] with Flinkt's processor and [RoundGeneratingProcessorProvider], which
+     * generates the sources of `rounds[n]`, by file name, in its round `n + 1`.
      */
-    private fun compileInRounds(handWritten: String, rounds: List<Map<String, String>>): CompilationResult {
+    private fun compileInRounds(
+        handWritten: String,
+        rounds: List<Map<String, String>>,
+        more: List<SourceFile> = emptyList(),
+    ): CompilationResult {
         val roundSources = tempDir.resolve("rounds").toFile()
         for ((index, sources) in rounds.withIndex()) {
             val dir = File(roundSources, (index + 1).toString()).apply { mkdirs() }
@@ -520,6 +621,6 @@ class KspRoundsTest {
         return KotlinCompilation(
             kspProcessorClasspath = KspTestSupport.processorClasspath + testClasses + services,
             kspProcessorOptions = mapOf(RoundGeneratingProcessorProvider.OPTION to roundSources.path),
-        ).compile(SourceFile("com/example/Types.kt", handWritten.trimIndent() + "\n"))
+        ).compile(SourceFile("com/example/Types.kt", handWritten.trimIndent() + "\n"), *more.toTypedArray())
     }
 }
