@@ -18,6 +18,8 @@ import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.tree.ClassNode
 
 /**
  * `@FlinkType` declarations that another KSP processor generates, which KSP hands to Flinkt's processor in later
@@ -401,6 +403,11 @@ class KspRoundsTest {
             val event = loader.loadClass("com.example.Event")
             val schema = assertInstanceOf(RecordSchema::class.java, registry.declaration(event)!!.schema)
             assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name }, build)
+            // The keys that the compiler wrote into Event's class file are generated.A and generated.B, and the
+            // persisted order is theirs. This holds for each build on its own, not only as agreement between them.
+            val compiledKeys = compiledFieldOrders(result, "com.example.Event")
+            assertEquals(mapOf("a" to 1, "b" to 0), compiledKeys, build)
+            assertEquals(compiledKeys.entries.sortedBy { it.value }.map { it.key }, schema.persistedFields.map { it.name }, build)
             val eventValue = event.getConstructor(int, int).newInstance(1, 2)
             val eventCodec = codecFor(registry, loader, "com.example.Event")
             assertEquals("00 00 00 02 00 00 00 01", hex(serialize(eventCodec, eventValue)), build)
@@ -805,6 +812,22 @@ class KspRoundsTest {
         )
         assertEquals(CompilationResult.KSP_ERROR, result.exitCode)
         assertFalse(File(result.workDir, "ksp/kotlin/com/example").exists())
+    }
+
+    /**
+     * The `@PersistedFieldOrder` keys that the compiler wrote into [binaryName]'s class file, by property name. The
+     * annotation is `BINARY`, so reflection can't read it. Kotlin writes a property's annotations on its synthetic
+     * `get<Name>$annotations()` method.
+     */
+    private fun compiledFieldOrders(result: CompilationResult, binaryName: String): Map<String, Int> {
+        val classFile = File(result.classesDir, binaryName.replace('.', '/') + ".class")
+        val node = ClassNode().also { ClassReader(classFile.readBytes()).accept(it, 0) }
+        return node.methods.filter { it.name.startsWith("get") && it.name.endsWith("\$annotations") }.mapNotNull { method ->
+            val order = method.invisibleAnnotations.orEmpty()
+                .singleOrNull { it.desc == "Lio/flinkt/PersistedFieldOrder;" } ?: return@mapNotNull null
+            val property = method.name.removePrefix("get").removeSuffix("\$annotations").replaceFirstChar { it.lowercase() }
+            property to order.values[order.values.indexOf("order") + 1] as Int
+        }.toMap()
     }
 
     private val header = "package com.example\n\nimport io.flinkt.FlinkType\n\n"
