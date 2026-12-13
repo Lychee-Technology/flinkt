@@ -153,6 +153,43 @@ class PersistedFieldOrderTest {
         assertEquals(nested, deserialize(codec("NestedPinned"), nestedBytes))
     }
 
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
+    fun `the all use-site target orders fields as the property target does`(compiler: KotlinCompiler) {
+        // Kotlin puts @all:PersistedFieldOrder on the property alone, the annotation's only target. KSP 2.3.13 also
+        // lists the accessors and the setter's parameter for it.
+        val result = compile(
+            compiler,
+            """
+            package com.example
+
+            import io.flinkt.FlinkType
+            import io.flinkt.PersistedFieldOrder
+
+            @FlinkType
+            data class ByAll(@all:PersistedFieldOrder(1) val a: Int, @all:PersistedFieldOrder(0) var b: Int)
+
+            @FlinkType
+            data class ByProperty(@property:PersistedFieldOrder(1) val a: Int, @property:PersistedFieldOrder(0) var b: Int)
+            """,
+        ).assertSuccess()
+
+        val loader = result.classLoader()
+        val registry = TypeRegistry.load(loader)
+        for (name in listOf("com.example.ByAll", "com.example.ByProperty")) {
+            val type = loader.loadClass(name)
+            val schema = assertInstanceOf(RecordSchema::class.java, registry.declaration(type)!!.schema)
+            assertEquals(listOf("b", "a"), schema.persistedFields.map { it.name }, name)
+            val value = type.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).newInstance(1, 2)
+            @Suppress("UNCHECKED_CAST")
+            val codec = assertInstanceOf(Resolution.Codec::class.java, registry.resolve(Reflection.typeOf(type)))
+                .codec as GeneratedCodec<Any>
+            val bytes = serialize(codec, value)
+            assertEquals("00 00 00 02 00 00 00 01", hex(bytes), name)
+            assertEquals(value, deserialize(codec, bytes), name)
+        }
+    }
+
     @Test
     fun `KSP rejects partial coverage, negative and repeated keys, and annotations on properties that aren't persisted`() {
         val code = """
@@ -182,6 +219,15 @@ class PersistedFieldOrderTest {
                 val display: String get() = "#${'$'}id"
             }
 
+            // With @all:, KSP lists the property's accessors and its setter's parameter too: each property fails once.
+            @FlinkType
+            data class AllBody(@all:PersistedFieldOrder(order = 0) val id: Long) {
+                @all:PersistedFieldOrder(order = 1)
+                var shown: String
+                    get() = "#${'$'}id"
+                    set(text) {}
+            }
+
             @FlinkType
             @JvmInline
             value class UserId(@property:PersistedFieldOrder(order = 0) val value: Long)
@@ -205,20 +251,21 @@ class PersistedFieldOrderTest {
                 "com.example.Twice.id has: each property's order is unique",
             line("val display") to "@PersistedFieldOrder is on com.example.Body.display, which isn't a " +
                 "primary-constructor property, so it isn't persisted. $rule",
+            line("var shown") to "@PersistedFieldOrder is on com.example.AllBody.shown, which isn't a " +
+                "primary-constructor property, so it isn't persisted. $rule",
             line("value class UserId") to "@PersistedFieldOrder is on com.example.UserId.value, the property of a " +
                 "value class, which is persisted as its underlying value and has no field order. $rule",
             line("value class UserId") to "com.example.UserId is a value class, and value classes aren't supported yet (#19)",
             line("data class Plain") to "@PersistedFieldOrder is on com.example.Plain.x, and com.example.Plain isn't a @FlinkType. $rule",
             line("val topLevel") to "@PersistedFieldOrder is on topLevel, which isn't a property of a class. $rule",
         )
-        assertEquals(
-            expected,
-            result.errors.map {
-                assertEquals(Origin.KSP, it.origin)
-                assertEquals("com/example/Records.kt", it.file)
-                it.line to it.message
-            }.toSet(),
-        )
+        val errors = result.errors.map {
+            assertEquals(Origin.KSP, it.origin)
+            assertEquals("com/example/Records.kt", it.file)
+            it.line to it.message
+        }
+        assertEquals(expected, errors.toSet())
+        assertEquals(expected.size, errors.size, "each error once:\n" + errors.joinToString("\n"))
     }
 
     private fun compile(compiler: KotlinCompiler, code: String): CompilationResult =

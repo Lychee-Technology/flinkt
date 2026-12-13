@@ -7,6 +7,7 @@ import com.google.devtools.ksp.processing.Dependencies
 import com.google.devtools.ksp.processing.KSPLogger
 import com.google.devtools.ksp.processing.Resolver
 import com.google.devtools.ksp.processing.SymbolProcessor
+import com.google.devtools.ksp.symbol.AnnotationUseSiteTarget
 import com.google.devtools.ksp.symbol.ClassKind
 import com.google.devtools.ksp.symbol.KSAnnotated
 import com.google.devtools.ksp.symbol.KSAnnotation
@@ -15,7 +16,9 @@ import com.google.devtools.ksp.symbol.KSDeclaration
 import com.google.devtools.ksp.symbol.KSDeclarationContainer
 import com.google.devtools.ksp.symbol.KSFile
 import com.google.devtools.ksp.symbol.KSFunctionDeclaration
+import com.google.devtools.ksp.symbol.KSPropertyAccessor
 import com.google.devtools.ksp.symbol.KSPropertyDeclaration
+import com.google.devtools.ksp.symbol.KSPropertySetter
 import com.google.devtools.ksp.symbol.KSValueParameter
 import com.google.devtools.ksp.symbol.Modifier
 import com.google.devtools.ksp.symbol.Visibility
@@ -300,6 +303,7 @@ internal class FlinktSymbolProcessor(
      * property's class doesn't resolve, because it may be an alias of `@FlinkType` that the round generates.
      */
     private fun checkPersistedFieldOrderTarget(symbol: KSAnnotated): OrderTarget {
+        if (isListedForAllTarget(symbol)) return OrderTarget.Valid
         val property = symbol as? KSPropertyDeclaration
         val owner = property?.parentDeclaration as? KSClassDeclaration
         val ownerName = owner?.let { it.qualifiedName?.asString() ?: it.simpleName.asString() }
@@ -321,6 +325,22 @@ internal class FlinktSymbolProcessor(
         }
         logger.error("@PersistedFieldOrder is on $problem. $ORDER_RULE", symbol)
         return OrderTarget.Invalid
+    }
+
+    /**
+     * Whether KSP lists [symbol] for `@PersistedFieldOrder` only because its property has the annotation with the
+     * `@all:` use-site target. Kotlin puts such an annotation where its targets allow, which is on the property alone,
+     * but KSP 2.3.13 also lists the property's accessors and its setter's parameter, none of which has the annotation
+     * among its own. The property is listed too, and is the one that's checked.
+     */
+    private fun isListedForAllTarget(symbol: KSAnnotated): Boolean {
+        val property = when (symbol) {
+            is KSPropertyAccessor -> symbol.receiver
+            is KSValueParameter -> (symbol.parent as? KSPropertySetter)?.receiver
+            else -> null
+        } ?: return false
+        return !symbol.hasAnnotation(PERSISTED_FIELD_ORDER) &&
+            orderAnnotation(property)?.useSiteTarget == AnnotationUseSiteTarget.ALL
     }
 
     private fun validateRecord(symbol: KSAnnotated, resolver: Resolver, graph: NestingGraph): ValidatedRecord? {
