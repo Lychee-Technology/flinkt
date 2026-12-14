@@ -329,16 +329,17 @@ internal class FlinktSymbolProcessor(
             when {
                 property.isDelegated() -> {
                     logger.error(
-                        "$qualifiedName.$propName is a delegated property, so its state wouldn't survive a restore. " +
-                            "Use a computed getter or a primary-constructor property",
+                        "$qualifiedName.$propName is a delegated property of type ${propertyType(property, resolver)}, " +
+                            "so its state wouldn't survive a restore. Use a computed getter or a primary-constructor property",
                         property,
                     )
                     valid = false
                 }
                 property.hasBackingField || Modifier.LATEINIT in property.modifiers -> {
                     logger.error(
-                        "$qualifiedName.$propName is a class-body property with a backing field, so its value wouldn't " +
-                            "survive a restore. Use a computed getter or a primary-constructor property",
+                        "$qualifiedName.$propName: ${propertyType(property, resolver)} is a class-body property with a " +
+                            "backing field, so its value wouldn't survive a restore. Use a computed getter or a " +
+                            "primary-constructor property",
                         property,
                     )
                     valid = false
@@ -352,9 +353,10 @@ internal class FlinktSymbolProcessor(
             for (prop in superClass.getDeclaredProperties()) {
                 if (Modifier.JAVA_STATIC in prop.modifiers) continue
                 if (prop.isDelegated() || prop.hasBackingField || Modifier.LATEINIT in prop.modifiers) {
+                    val inherited = "$superName.${prop.simpleName.asString()}"
                     logger.error(
-                        "$qualifiedName inherits stored state $superName.${prop.simpleName.asString()} from $superName, " +
-                            "which wouldn't survive a restore",
+                        "$qualifiedName inherits stored state $inherited from $superName, which wouldn't survive a " +
+                            "restore ($inherited: ${propertyType(prop, resolver)})",
                         declaration,
                     )
                     valid = false
@@ -375,8 +377,8 @@ internal class FlinktSymbolProcessor(
             }
             if (restrictedVis != null) {
                 logger.error(
-                    "$qualifiedName.$propName has a ${restrictedVis.name.lowercase()} getter, so generated code can't " +
-                        "read it. Make it public or internal",
+                    "$qualifiedName.$propName: ${propertyType(property, resolver)} has a " +
+                        "${restrictedVis.name.lowercase()} getter, so generated code can't read it. Make it public or internal",
                     property,
                 )
                 valid = false
@@ -425,6 +427,10 @@ internal class FlinktSymbolProcessor(
             persistedFields = persistedFields!!,
         )
     }
+
+    /** [property]'s type as the field-type errors name it: aliases expanded, arguments and `?` kept. For errors only. */
+    private fun propertyType(property: KSPropertyDeclaration, resolver: Resolver): String =
+        describeType(property.type.resolve().unwrapTypeAliases(resolver))
 
     private fun validateFieldType(ownerName: String, property: KSPropertyDeclaration, resolver: Resolver): FieldKind? {
         val propName = property.simpleName.asString()
