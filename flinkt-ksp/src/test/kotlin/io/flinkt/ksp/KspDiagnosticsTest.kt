@@ -10,12 +10,64 @@ import io.flinkt.testing.compile.SourceFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.Arguments
+import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.MethodSource
 
 /**
  * Negative KSP compile tests covering every error row of the persisted-state rule table and every unsupported
  * declaration and field type in the first slice.
  */
 class KspDiagnosticsTest {
+    @ParameterizedTest
+    @EnumSource(KotlinCompiler::class)
+    fun `the property diagnostic fixtures are legal Kotlin without the processor`(compiler: KotlinCompiler) {
+        // So a failure with the processor can only be the processor's.
+        val result = KotlinCompilation(compiler).compile(SourceFile(PROPERTY_FIXTURES_PATH, PROPERTY_FIXTURES))
+            .assertSuccess()
+        assertTrue(result.errors.isEmpty(), result.errors.joinToString("\n"))
+    }
+
+    /**
+     * #11: an unsupported declaration fails "with a diagnostic naming the declaration, the property and the type, as
+     * in `Bad.value: UnsupportedType`", which covers every error row of its table. Each case's type is the one its
+     * fixture declares. One KSP error has to hold all of it, and the wording and punctuation are free. KSP analyzes
+     * the source with the same pinned KSP2 under both compilers, which then compile what it generated.
+     */
+    @ParameterizedTest(name = "{0}: {1}")
+    @MethodSource("propertyCases")
+    fun `a property's diagnostic names its declaration, the property, and its type`(
+        compiler: KotlinCompiler,
+        case: PropertyCase,
+    ) {
+        val result = propertyFixtureResults.getOrPut(compiler) {
+            val failed = compileSingle(PROPERTY_FIXTURES, compiler, PROPERTY_FIXTURES_PATH).assertFailure("[ksp]")
+            assertEquals(CompilationResult.KSP_ERROR, failed.exitCode)
+            assertAllKspErrors(failed)
+            failed
+        }
+
+        val named = result.errors.filter { case.owner.containsMatchIn(it.message) && case.property.containsMatchIn(it.message) }
+        assertTrue(
+            named.isNotEmpty(),
+            "No KSP error names ${case.declaration} and ${case.propertyName}.\nActual errors:\n" +
+                result.errors.joinToString("\n") { "  $it" },
+        )
+        val checks = listOfNotNull(
+            "the type ${case.type}" to case.typeToken,
+            "the reason (${case.reason.pattern})" to case.reason,
+            case.remedy?.let { "the remedy (${it.pattern})" to it },
+        )
+        assertTrue(
+            named.any { error -> checks.all { (_, regex) -> regex.containsMatchIn(error.message) } },
+            "No KSP error about $case holds all of it.\n" + named.joinToString("\n") { error ->
+                val missing = checks.filterNot { (_, regex) -> regex.containsMatchIn(error.message) }.map { it.first }
+                "  $error\n    missing: ${missing.joinToString()}"
+            },
+        )
+    }
+
     @Test
     fun `rejects body properties with backing fields, lateinit, delegated properties, and inherited state`() {
         val code = """
@@ -562,5 +614,102 @@ class KspDiagnosticsTest {
             "Expected a KSP error containing ${parts.joinToString { "\"$it\"" }}.\nActual errors:\n" +
                 result.errors.joinToString("\n") { "  $it" },
         )
+    }
+
+    /** A rejected property of [PROPERTY_FIXTURES], the type its source declares, and what its error must say. */
+    class PropertyCase(
+        val declaration: String,
+        val propertyName: String,
+        val type: String,
+        val reason: Regex,
+        val remedy: Regex? = null,
+    ) {
+        val owner: Regex = token(declaration)
+        val property: Regex = token(propertyName)
+
+        /** The type, `kotlin.`-qualified or not, as a whole: `String` isn't in `String?`, `Strings` or `Lazy<String>`. */
+        val typeToken: Regex = Regex("""(?<![\w$.<])(?:kotlin\.)?${Regex.escape(type)}(?![\w$?<>]|\.\w)""")
+
+        override fun toString(): String = "$declaration.$propertyName: $type"
+
+        private fun token(name: String) = Regex("""(?<![\w$])(?<!kotlin\.)${Regex.escape(name)}(?![\w$])""")
+    }
+
+    companion object {
+        private const val PROPERTY_FIXTURES_PATH = "proof/PropertyFixtures.kt"
+
+        // Each declaration's types differ, so a type can't be matched from another property of its declaration.
+        private val PROPERTY_FIXTURES = """
+            package proof
+
+            import io.flinkt.FlinkType
+            import kotlin.properties.Delegates
+
+            @FlinkType
+            data class Access(private val secret: String)
+
+            @FlinkType
+            data class Restricted(protected val hidden: Long)
+
+            @FlinkType
+            data class Body(val id: Int) {
+                val extra: Boolean = true
+            }
+
+            @FlinkType
+            data class Late(val id: Int) {
+                lateinit var label: String
+            }
+
+            @FlinkType
+            data class Lazy(val id: Int) {
+                val cached: Char by lazy { 'Q' }
+            }
+
+            @FlinkType
+            data class Observed(val id: Int) {
+                var level: Short by Delegates.observable(0.toShort()) { _, _, _ -> }
+            }
+
+            open class Base {
+                var score: Double = 1.0
+            }
+
+            @FlinkType
+            data class Child(val id: Int) : Base()
+
+            open class RankBase(val rank: Float)
+
+            @FlinkType
+            data class Ranked(val id: Int) : RankBase(1f)
+
+            @FlinkType
+            data class Nullable(val note: String?)
+        """.trimIndent() + "\n"
+
+        private val STORED = Regex("(?i)backing field|stored|survive|restore|persist")
+        private val REMEDY = Regex("(?i)computed getter|constructor property")
+        private val DELEGATED = Regex("(?i)delegat")
+        private val INHERITED = Regex("(?i)inherit|superclass")
+
+        private val PROPERTY_CASES = listOf(
+            PropertyCase("Access", "secret", "String", Regex("""(?i)\bprivate\b""")),
+            PropertyCase("Restricted", "hidden", "Long", Regex("""(?i)\bprotected\b""")),
+            PropertyCase("Body", "extra", "Boolean", STORED, REMEDY),
+            PropertyCase("Late", "label", "String", STORED, REMEDY),
+            PropertyCase("Lazy", "cached", "Char", DELEGATED),
+            PropertyCase("Observed", "level", "Short", DELEGATED),
+            PropertyCase("Child", "score", "Double", INHERITED),
+            PropertyCase("Ranked", "rank", "Float", INHERITED),
+            // Already names its type: the control that the oracle accepts a complete diagnostic.
+            PropertyCase("Nullable", "note", "String?", Regex("(?i)null")),
+        )
+
+        /** One compilation per compiler, shared by its cases. */
+        private val propertyFixtureResults = mutableMapOf<KotlinCompiler, CompilationResult>()
+
+        @JvmStatic
+        fun propertyCases(): List<Arguments> =
+            KotlinCompiler.entries.flatMap { compiler -> PROPERTY_CASES.map { Arguments.of(compiler, it) } }
     }
 }
