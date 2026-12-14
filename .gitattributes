@@ -2,3 +2,6 @@
 /gradlew        text eol=lf
 *.bat           text eol=crlf
 *.jar           binary
+
+# The Kotlin ABI dumps end with a blank line, which checkKotlinAbi requires, so git's whitespace check allows it.
+*.api           whitespace=-blank-at-eof

@@ -25,6 +25,15 @@ internal class Resolver(private val registry: TypeRegistry) {
     /** The types whose codecs are being created, outermost first, to stop a type that contains itself. */
     private val creating = ArrayList<FlinktType>()
 
+    /**
+     * The codecs this resolution has created, by type. A codec holds no state that changes between calls, so every
+     * record that contains a type shares its codec. Without this, a type reached through two paths would have its
+     * codec, and that codec's own nested codecs, created once per path: a schema of `n` declarations in which each
+     * level's records both hold the next level's two would create exponentially many. It lives only as long as this
+     * resolution, so the registry caches nothing and two resolutions share no codec.
+     */
+    private val created = HashMap<FlinktType, GeneratedCodec<*>>()
+
     fun resolve(type: FlinktType): Resolution {
         if (type.isNullable) unsupported(type, "nullable types aren't supported yet")
         return when (val shape = type.shape) {
@@ -59,6 +68,7 @@ internal class Resolver(private val registry: TypeRegistry) {
     }
 
     private fun create(type: FlinktType, factory: CodecFactory<*>): GeneratedCodec<*> {
+        created[type]?.let { return it }
         if (type in creating) {
             val cycle = (creating.subList(creating.indexOf(type), creating.size) + type).joinToString(" -> ")
             unsupported(type, "its codec needs itself ($cycle), and recursive types aren't supported yet")
@@ -66,7 +76,7 @@ internal class Resolver(private val registry: TypeRegistry) {
         creating += type
         val context = Context(type)
         try {
-            return factory.create(context)
+            return factory.create(context).also { created[type] = it }
         } finally {
             context.open = false
             creating.removeAt(creating.lastIndex)
